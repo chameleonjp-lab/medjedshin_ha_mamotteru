@@ -1,18 +1,64 @@
 name: Deploy game to GitHub Pages
 
 on:
+  pull_request:
+    branches: [main]
   push:
     branches: [main]
   workflow_dispatch:
 
-concurrency:
-  group: github-pages
-  cancel-in-progress: false
+permissions:
+  contents: read
 
 jobs:
-  deploy:
-    if: github.ref == 'refs/heads/main'
+  validate:
     runs-on: ubuntu-latest
+    timeout-minutes: 8
+    permissions:
+      contents: read
+    outputs:
+      artifact_name: ${{ steps.artifact.outputs.name }}
+    steps:
+      - name: Check out the game
+        uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      - name: Prepare the site
+        run: |
+          mkdir public
+          cp index.html ranking-client.js localization.js translations.js public/
+          cp -R vendor assets public/
+
+      - name: Validate the staged site
+        run: python3 .github/ci/verify_pages_stage.py public
+
+      - name: Name the validated artifact
+        id: artifact
+        shell: bash
+        run: |
+          eligible=false
+          if [[ "$GITHUB_REF" == refs/heads/main ]]; then
+            case "$GITHUB_EVENT_NAME" in push|workflow_dispatch) eligible=true;; esac
+          fi
+          printf 'eligible=%s\nname=github-pages-%s-%s\n' "$eligible" "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT" >> "$GITHUB_OUTPUT"
+
+      - name: Upload the site
+        if: github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && steps.artifact.outputs.eligible == 'true'
+        uses: actions/upload-pages-artifact@v4
+        with:
+          name: ${{ steps.artifact.outputs.name }}
+          path: public
+
+  deploy:
+    needs: validate
+    if: github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    concurrency:
+      group: github-pages
+      queue: max
+      cancel-in-progress: false
     permissions:
       contents: read
       pages: write
@@ -21,27 +67,10 @@ jobs:
       name: github-pages
       url: ${{ steps.deployment.outputs.page_url }}
     env:
-      PAGES_ARTIFACT_NAME: github-pages-${{ github.run_attempt }}
+      PAGES_ARTIFACT_NAME: ${{ needs.validate.outputs.artifact_name }}
     steps:
-      - name: Check out the game
-        uses: actions/checkout@v6
-        with:
-          persist-credentials: false
-
       - name: Configure GitHub Pages
         uses: actions/configure-pages@v5
-
-      - name: Prepare the site
-        run: |
-          mkdir public
-          cp index.html ranking-client.js localization.js translations.js public/
-          cp -R vendor assets public/
-
-      - name: Upload the site
-        uses: actions/upload-pages-artifact@v4
-        with:
-          name: ${{ env.PAGES_ARTIFACT_NAME }}
-          path: public
 
       - name: Verify the site artifact is available
         id: artifact_ready
@@ -61,6 +90,16 @@ jobs:
         with:
           name: ${{ env.PAGES_ARTIFACT_NAME }}
           path: ${{ runner.temp }}/pages-artifact-check
+
+      - name: Verify the current publishing commit
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          [[ "$GITHUB_REF" == refs/heads/main ]]
+          case "$GITHUB_EVENT_NAME" in push|workflow_dispatch) ;; *) exit 1;; esac
+          current=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/main" --jq .object.sha)
+          [[ "$current" == "$GITHUB_SHA" ]]
 
       - name: Deploy the site
         id: deployment
