@@ -439,6 +439,10 @@
     }
     .result-board-list li strong { text-align: end; font-variant-numeric: tabular-nums; }
     #result-board-retry { min-height: 44px; }
+    .medjed-share-options { margin-top: 10px; border: 1px solid #7b6328; border-radius: 10px; padding: 4px 9px; font-size: 13px; }
+    .medjed-share-options summary { min-height: 44px; padding-block: 13px; cursor: pointer; color: #ffd700; }
+    .medjed-share-options a { display: inline-grid; align-items: center; min-height: 44px; text-decoration: none; margin: 4px; }
+    .medjed-share-options a[hidden] { display: none; }
     .ranking-feedback { margin-bottom: 12px; color: #e2dac9; font-size: 12px; }
     .ranking-feedback button { min-height: 44px; margin-top: 4px; }
 
@@ -711,6 +715,12 @@
           <button type="button" class="modal-secondary-btn" id="res-title-btn" data-i18n="home">ホーム</button>
           <a class="modal-secondary-btn" id="res-ranking" href="https://chameleonjp-lab.github.io/chameleonjp_lab/ranking.html?game=medjedshin_ha_mamotteru" target="_blank" rel="noopener noreferrer" data-i18n="ranking">ランキング</a>
         </div>
+        <details id="result-image-options" class="medjed-share-options" hidden>
+          <summary id="result-image-label"></summary>
+          <p id="result-image-status" role="status"></p>
+          <a id="result-image-save" class="modal-secondary-btn" download="medjed-result.png" hidden></a>
+          <a id="result-image-compose" class="modal-secondary-btn" target="_blank" rel="noopener noreferrer"></a>
+        </details>
       </div>
     </div>
 
@@ -3790,9 +3800,202 @@
           }
         };
 
-        let resultShareLines = [];
+        const shareLabels = {
+          ja: ['画像を保存', 'Xの投稿画面を開く', '結果画像を作成中…', 'Xで保存した画像を添付できます。', '画像を作成できませんでした。本文は共有できます。'],
+          en: ['Save image', 'Open X composer', 'Preparing the result image…', 'Attach the saved image in X.', 'Could not create the image. You can still share text.'],
+          es: ['Guardar imagen', 'Abrir editor de X', 'Preparando la imagen…', 'Adjunta la imagen guardada en X.', 'No se pudo crear la imagen. Puedes compartir el texto.'],
+          'pt-BR': ['Salvar imagem', 'Abrir editor do X', 'Preparando a imagem…', 'Anexe a imagem salva no X.', 'A imagem não foi criada. Você pode compartilhar o texto.'],
+          'zh-Hans': ['保存图片', '打开 X 发帖页', '正在制作结果图片…', '请在 X 中附上已保存的图片。', '无法生成图片，仍可分享文字。'],
+          fr: ['Enregistrer l’image', 'Ouvrir le composeur X', 'Préparation de l’image…', 'Joignez l’image enregistrée dans X.', 'Image indisponible. Vous pouvez partager le texte.'],
+          de: ['Bild speichern', 'X-Editor öffnen', 'Ergebnisbild wird erstellt…', 'Hänge das gespeicherte Bild in X an.', 'Das Bild konnte nicht erstellt werden. Du kannst den Text teilen.'],
+          ko: ['이미지 저장', 'X 작성 화면 열기', '결과 이미지 준비 중…', 'X에서 저장한 이미지를 첨부하세요.', '이미지를 만들지 못했습니다. 글은 공유할 수 있습니다.'],
+          ru: ['Сохранить изображение', 'Открыть редактор X', 'Подготовка изображения…', 'Прикрепите сохранённое изображение в X.', 'Изображение недоступно. Можно поделиться текстом.'],
+          it: ['Salva immagine', 'Apri la bozza su X', 'Preparazione dell’immagine…', 'Allega l’immagine salvata in X.', 'Immagine non disponibile. Puoi condividere il testo.'],
+          'zh-Hant': ['儲存圖片', '開啟 X 發文頁', '正在製作結果圖片…', '請在 X 中附上已儲存的圖片。', '無法產生圖片，仍可分享文字。'],
+          id: ['Simpan gambar', 'Buka editor X', 'Menyiapkan gambar hasil…', 'Lampirkan gambar yang disimpan di X.', 'Gambar tidak tersedia. Teks masih bisa dibagikan.'],
+          tr: ['Görseli kaydet', 'X düzenleyicisini aç', 'Sonuç görseli hazırlanıyor…', 'Kaydedilen görseli X’e ekle.', 'Görsel oluşturulamadı. Metni paylaşabilirsin.'],
+          vi: ['Lưu ảnh', 'Mở trình soạn X', 'Đang tạo ảnh kết quả…', 'Đính kèm ảnh đã lưu trong X.', 'Không tạo được ảnh. Bạn vẫn có thể chia sẻ văn bản.'],
+          th: ['บันทึกรูป', 'เปิดหน้าสร้างโพสต์ X', 'กำลังเตรียมรูปผลลัพธ์…', 'แนบรูปที่บันทึกใน X', 'สร้างรูปไม่ได้ แต่ยังแชร์ข้อความได้'],
+        };
+        function drawMedjedResult(snapshot) {
+          const canvas = document.createElement('canvas');
+          const ctx = canvas.getContext('2d');
+          if (!ctx) throw new Error('Canvas unavailable');
+          const width = 960, pad = 66, usable = width - 2 * pad;
+          const gold = '#ffd700', pale = '#f4f1ea', muted = '#c8c4ba';
+          const text = [], shapes = [];
+          const font = (px, weight) => weight + ' ' + px + 'px system-ui, -apple-system, "Noto Sans CJK JP", sans-serif';
+          const word = typeof Intl.Segmenter === 'function' ? new Intl.Segmenter(snapshot.language, {granularity:'word'}) : null;
+          const grapheme = typeof Intl.Segmenter === 'function' ? new Intl.Segmenter(snapshot.language, {granularity:'grapheme'}) : null;
+          const split = (s, seg) => seg ? [...seg.segment(s)].map(entry => entry.segment) : [...s];
+          function lines(value, x, y, px, weight, max, fill, align = 'left') {
+            ctx.font = font(px, weight);
+            let row = '';
+            function emit() {
+              if (!row.trim()) return;
+              text.push({row:row.trim(),x,y,px,weight,fill,align});
+              y += Math.ceil(px * 1.32); row = '';
+            }
+            for (const token of word ? split(String(value), word) : String(value).split(/(\s+)/)) {
+              if (row && ctx.measureText(row + token).width > max) {
+                // Do not orphan terminal punctuation on its own line.
+                if (token.trimStart() && '、。！？：；…）」』】》〉〕]!?,.:;'.includes(token.trimStart()[0])) {
+                  const tail = split(row.trimEnd(),grapheme), paired = tail.pop();
+                  if (tail.length) {row=tail.join('');emit();row=paired;}
+                  else emit();
+                } else emit();
+              }
+              if (ctx.measureText(token).width <= max) row += row ? token : token.trimStart();
+              else for (const c of split(token, grapheme)) {
+                if (row && ctx.measureText(row + c).width > max) emit();
+                row += c;
+              }
+            }
+            emit();
+            return y;
+          }
+          const box = (x,y,w,h,r,fill,stroke) => shapes.push({x,y,w,h,r,fill,stroke});
+          let y = lines(snapshot.game,pad,67,33,850,usable,gold);
+          const outcomeY = y + 10, headWidth = usable - (snapshot.rank ? 140 : 0);
+          let headingSize=52;
+          for (;headingSize>38;headingSize-=2) {
+            ctx.font=font(headingSize,900);
+            if(ctx.measureText(snapshot.outcome).width <= headWidth) break;
+          }
+          y = lines(snapshot.outcome,pad,outcomeY,headingSize,900,headWidth,pale);
+          y = lines(snapshot.subtitle,pad,y + 4,28,650,headWidth,muted);
+          if (snapshot.rank) {
+            box(width-pad-105,outcomeY+4,105,105,53,'#3a3324','#d4af37');
+            lines(snapshot.rank,width-pad-53,outcomeY+20,51,900,82,gold,'center');
+            y = Math.max(y,outcomeY+123);
+          }
+          const heroY = y + 16;
+          y = lines(snapshot.scoreLabel,width/2,heroY+19,30,800,usable-40,muted,'center');
+          let size = 98;
+          for (;size>42;size-=2) {
+            ctx.font = font(size,900);
+            if (ctx.measureText(snapshot.score).width <= usable-70) break;
+          }
+          y = lines(snapshot.score,width/2,y+3,size,900,usable-66,gold,'center');
+          if (snapshot.record) {
+            const labelTop = y-3;
+            y = lines(snapshot.record,width/2,labelTop+5,29,900,usable-160,'#fff','center');
+            box(146,labelTop,668,y-labelTop,18,'#a82623');
+          }
+          shapes.splice(0,0,{x:pad,y:heroY,w:usable,h:y-heroY+18,r:20,fill:'#2d2a23',stroke:'#7b6328'});
+          y += 39;
+          const gap = 12, tileWidth = (usable-gap)/2;
+          for (let i=0;i<snapshot.metrics.length;i+=2) {
+            const top = y, frames = [];
+            for (let k=0;k<2&&i+k<snapshot.metrics.length;k++) {
+              const x = pad+k*(tileWidth+gap), item = snapshot.metrics[i+k];
+              let bottom = lines(item.label,x+19,top+15,30,730,tileWidth-38,muted);
+              bottom = lines(item.value,x+19,bottom+2,37,850,tileWidth-38,item.color||pale);
+              frames.push({x,bottom});
+            }
+            y = Math.max(...frames.map(frame=>frame.bottom))+9;
+            for (const frame of frames) box(frame.x,top,tileWidth,y-top,15,'#1f283e');
+            y += 12;
+          }
+          y = lines(snapshot.damageHeading,pad,y+12,32,900,usable,gold)+12;
+          if (!snapshot.damage.length) y = lines(snapshot.empty,pad,y,26,600,usable,muted)+9;
+          for (const item of snapshot.damage) {
+            const top = y;
+            let bottom = lines(item.label,pad+13,top+5,27,750,usable-255,pale);
+            bottom = Math.max(bottom,lines(item.value,width-pad-15,top+5,27,800,220,gold,'right'));
+            const trackY = bottom+2;
+            box(pad+13,trackY,usable-26,11,6,'#36415a');
+            shapes.push({bar:true,x:pad+13,y:trackY,w:(usable-26)*item.ratio,h:11,r:6});
+            y = trackY+25;
+          }
+          canvas.width=width; canvas.height=y+59;
+          const background = ctx.createLinearGradient(0,0,width,canvas.height);
+          background.addColorStop(0,'#202e49');background.addColorStop(1,'#070a16');
+          ctx.fillStyle=background;ctx.fillRect(0,0,width,canvas.height);
+          function paint(shape) {
+            ctx.beginPath();ctx.roundRect(shape.x,shape.y,shape.w,shape.h,shape.r);
+            if (shape.bar) {
+              const bar = ctx.createLinearGradient(shape.x,0,shape.x+shape.w,0);
+              bar.addColorStop(0,'#00e5ff');bar.addColorStop(1,gold);ctx.fillStyle=bar;
+            } else ctx.fillStyle = shape.fill;
+            ctx.fill();
+            if(shape.stroke){ctx.strokeStyle=shape.stroke;ctx.lineWidth=2.5;ctx.stroke();}
+          }
+          paint({x:26,y:25,w:width-52,h:canvas.height-50,r:29,fill:'#101625',stroke:'#d4af37'});
+          for (const shape of shapes) paint(shape);
+          ctx.textBaseline='top';
+          for (const item of text) {
+            ctx.font = font(item.px,item.weight); ctx.fillStyle=item.fill;ctx.textAlign=item.align;
+            ctx.fillText(item.row,item.x,item.y);
+          }
+          return canvas;
+        }
+        const resultImageControls = {
+          details: document.getElementById('result-image-options'),
+          summary: document.getElementById('result-image-label'),
+          save: document.getElementById('result-image-save'),
+          composer: document.getElementById('result-image-compose'),
+          status: document.getElementById('result-image-status'),
+        };
+        let resultImageSeq = 0, resultImage = null, resultImageBusy = false;
+        function clearResultImage() {
+          resultImageSeq += 1;
+          if (resultImage?.url) URL.revokeObjectURL(resultImage.url);
+          resultImage = null; resultImageBusy = false;
+          const {details, save, composer} = resultImageControls;
+          details.hidden = true; details.open = false;
+          save.hidden = true; save.removeAttribute('href');
+          composer.removeAttribute('href');
+        }
+        function captureMedjedResult(snapshot, lines) {
+          clearResultImage();
+          const seq = resultImageSeq, {details,summary,save,composer,status} = resultImageControls;
+          const labels = shareLabels[snapshot.language] ?? shareLabels.en;
+          const text = [...lines,hashtag].join('\n');
+          const intent = new URL('https://x.com/intent/tweet');
+          intent.searchParams.set('text',text); intent.searchParams.set('url',publicUrl);
+          resultImage = {seq,text,intent:intent.href,ready:false,failed:false,url:'',file:null};
+          summary.textContent=labels[0]; save.textContent=labels[0];composer.textContent=labels[1];status.textContent=labels[2];
+          composer.href=intent.href;
+          const fail = () => {
+            if (seq !== resultImageSeq) return;
+            resultImage.failed = true; status.textContent = labels[4];
+          };
+          const paint = () => {
+            if (seq !== resultImageSeq) return;
+            try {
+              drawMedjedResult(snapshot).toBlob(blob => {
+                if (seq !== resultImageSeq) return;
+                if (!blob) { fail(); return; }
+                try {
+                  resultImage.url = URL.createObjectURL(blob);
+                  save.href=resultImage.url; save.hidden=false;
+                  try { resultImage.file = typeof File === 'function' ? new File([blob],'medjed-result.png',{type:'image/png'}) : null; } catch {}
+                  resultImage.ready = true; status.textContent=labels[3];
+                } catch { fail(); }
+              },'image/png');
+            } catch { fail(); }
+          };
+          if (document.fonts?.status === 'loading') document.fonts.ready.then(paint,paint);
+          else paint();
+        }
         document.getElementById('result-x-post').addEventListener('click', () => {
-          if (gameState === 'RESULT') openXPost(...resultShareLines);
+          if (gameState !== 'RESULT' || !resultImage || resultImageBusy) return;
+          const image = resultImage, {details,save} = resultImageControls;
+          const show = () => {details.hidden=false; details.open=true;};
+          const openComposer = () => {try {window.open(image.intent,'_blank','noopener,noreferrer');}catch {}};
+          if (!image.ready) { show(); if (image.failed) openComposer(); return; }
+          const payload = {files:[image.file],text:image.text,url:publicUrl};
+          let support = false;
+          try { support = !!image.file && typeof navigator.share === 'function' && navigator.canShare?.(payload) === true; } catch {}
+          if (!support) {show(); save.click(); openComposer(); return;}
+          resultImageBusy = true;
+          const settle = (error) => {
+            if (image.seq !== resultImageSeq) return;
+            resultImageBusy = false;
+            if (error && error.name !== 'AbortError') show();
+          };
+          try { Promise.resolve(navigator.share(payload)).then(()=>settle(),settle); } catch (error) { settle(error); }
         });
         const nameInput = document.getElementById('player-name');
         const ranking = window.MedjedRanking;
@@ -4207,7 +4410,7 @@
           const scoreLabel = retired ? 'partialScore' : 'finalScore';
           translatedText(document.getElementById('res-score-label'), scoreLabel);
           document.getElementById('res-score').innerHTML = `${number(finalScore)}${isNewRec ? `<span class="new-rec">${t('newRecord')}</span>` : ''}`;
-          resultShareLines = [`${t(scoreLabel)} ${number(finalScore)}`, `${t('reachedWave')} ${number(currentWave)} / 40`];
+          const resultShareLines = [`${t(scoreLabel)} ${number(finalScore)}`, `${t('reachedWave')} ${number(currentWave)} / 40`];
           if (retired) resultShareLines.unshift(t('retiredTitle'));
           rankingStatus.textContent = retired ? t('retireUnranked') : '';
           rankingRetry.hidden = true;
@@ -4239,6 +4442,21 @@
                 return `<div class="dmg-bar-row"><div class="dmg-bar-label">${label}</div><div class="dmg-bar-track"><div class="dmg-bar-fill" style="width:${pct.toFixed(1)}%"></div></div><div class="dmg-bar-val">${number(val)}</div></div>`;
               }).join('');
 
+          const resultSnapshot = {
+            language: document.documentElement.lang || 'ja',
+            game:t('title'), outcome:document.getElementById('res-title').textContent,
+            subtitle:document.getElementById('res-sub').textContent, rank:retired?'':rank,
+            scoreLabel:t(scoreLabel), score:number(finalScore), record:isNewRec?t('newRecord'):'',
+            metrics:[...document.querySelectorAll('#res-grid .result-cell')].map(cell=>({
+              label:cell.querySelector('span').textContent, value:cell.querySelector('strong').textContent, color:cell.querySelector('strong').style.color,
+            })),
+            damageHeading:t('damageChart'), empty:t('noDamage'),
+            damage:entries.map(([id,val])=>({
+              label:id==='reflect'?`🛡️ ${t('reflect')}`:`${SKILLS_DATA[id].icon} ${skillName(id)}`,
+              value:number(val), ratio:Math.max(4,(val/maxV)*100)/100,
+            })),
+          };
+          captureMedjedResult(resultSnapshot,resultShareLines);
           resultModal.classList.add('visible');
           refreshResultBoard();
         };
@@ -4416,6 +4634,7 @@
           audio.unlock();
           titleScreen.classList.add('hidden');
           resultModal.classList.remove('visible');
+          clearResultImage();
           pauseModal.classList.remove('visible');
           luModal.classList.remove('visible');
           chestModal.classList.remove('visible');
@@ -4461,6 +4680,7 @@
           audio.setBgmMode('title');
           hudRoot.classList.add('hidden');
           resultModal.classList.remove('visible');
+          clearResultImage();
           pauseModal.classList.remove('visible');
           bossHud.classList.remove('visible');
           titleScreen.classList.remove('hidden');
