@@ -7,7 +7,12 @@
   const nameKey = 'medjed_player_name_v1';
   const playerKey = 'medjed_player_id_v1';
   const pendingPrefix = 'medjed_ranking_pending_v1:';
-  const lifetime = 14 * 24 * 60 * 60 * 1000;
+  const batchPrefix = 'medjed_ranking_batch_pending_v1:';
+  // Enable only after the receiver and both dated readers are verified.
+  const batchEnabled = false;
+  let batchPromise;
+  let background;
+  let replayingOld;
   const uuidPattern = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
   const forbiddenNameCharacters = /[\u0000-\u001f\u007f-\u009f\u061c\u200b\u200e\u200f\u202a-\u202e\u2060\u2066-\u2069]/u;
   const starting = new Map();
@@ -39,8 +44,10 @@
     set(nameKey, name);
     const run = {
       id: crypto.randomUUID(), playerId, name, clientVersion, createdAt: Date.now(), started: false,
+      batch: batchEnabled,
     };
     storePending(run);
+    if (run.batch) void enqueueBatch(run).catch(() => {});
     return run;
   }
 
@@ -49,15 +56,191 @@
     storePending(run);
   }
 
+  function pendingKey(run) {return (run.batch ? batchPrefix : pendingPrefix) + run.id;}
   function storePending(run) {
-    set(pendingPrefix + run.id, JSON.stringify(run));
+    const key = pendingKey(run);
+    const prior = readPending(key);
+    // Another tab may have stored an accepted receipt or a recorded finish.
+    set(key, JSON.stringify({
+      ...run, started: run.started || prior?.started === true,
+      retryNotBefore: run.retryNotBefore ?? prior?.retryNotBefore,
+      result: run.result ?? prior?.result,
+      terminal: run.terminal ?? prior?.terminal,
+    }));
+  }
+
+  // Receipt-preserving sender for Medjed; keeps the canonical player/UUID/name receipt.
+  const uuidV4 = /^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/i;
+  const max = 2147483647;
+  const minute = 60_000;
+  const request = q => new Promise((yes,no)=>{q.onsuccess=()=>yes(q.result);q.onerror=()=>no(q.error);});
+  function playDayJst(t) {
+    if (!Number.isFinite(t) || t<0 || t>253402214399999) throw new TypeError('Invalid start timestamp');
+    return new Date(t + 9*60*minute).toISOString().slice(0,10);
+  }
+  function createReceiptOutbox({indexedDB, keyRange, uuid, dbName='medjed-start-receipts:v2'}) {
+    let opening;
+    const open = async () => {
+      if (!opening) {
+        opening = (async () => {
+          const q = indexedDB.open(dbName,1);
+          q.onupgradeneeded=()=>{
+            const db=q.result;
+            db.createObjectStore('meta');
+            db.createObjectStore('entries',{keyPath:'seq'}).createIndex('id','id',{unique:true});
+          };
+          return request(q);
+        })();
+      }
+      try { return await opening; } catch (e) { opening=undefined; throw e; }
+    };
+    async function tx(work) {
+      const transaction=(await open()).transaction(['meta','entries'],'readwrite');
+      const done=new Promise((yes,no)=>{
+        transaction.oncomplete=yes;
+        transaction.onabort=()=>no(transaction.error??new Error('Start transaction aborted'));
+      });
+      const action=work(transaction.objectStore('meta'),transaction.objectStore('entries'))
+        .catch(e=>{try {transaction.abort();} catch {} throw e;});
+      return (await Promise.all([action,done]))[0];
+    }
+    return {
+      claimLegacy(now) {
+        return tx(async m => {
+          const state=await request(m.get('legacy-replay'));
+          if((state?.due??0)>now) return false;
+          await request(m.put({due:now+minute,failures:state?.failures??0},'legacy-replay'));
+          return true;
+        });
+      },
+      settleLegacy(now, failed) {
+        return tx(async m => {
+          const state=await request(m.get('legacy-replay'));
+          if(!state) return;
+          const failures=failed ? Math.min(5,state.failures+1) : 0;
+          await request(m.put({due:now+Math.min(15*minute,minute*2**failures),failures},'legacy-replay'));
+        });
+      },
+      append(run) {
+        const id=run.id, startedAt=run.createdAt;
+        if (typeof id!=='string' || !uuidV4.test(id)) throw new TypeError('Invalid receipt UUID');
+        const day=playDayJst(startedAt);
+        return tx(async(m,e)=>{
+          const old=await request(e.index('id').get(id)); if(old){
+            if(old.playerId!==run.playerId || old.name!==run.name ||
+               old.version!==run.clientVersion || old.day!==day) throw new Error('Receipt identity conflict');
+            return old;
+          }
+          const meta=await request(m.get('s'))??{producer:uuid(),last:0,ack:0,due:0,failures:0};
+          if(!uuidV4.test(meta.producer)||meta.last>=max) throw new Error('Invalid or exhausted receipt stream');
+          if(meta.last===meta.ack) meta.due=startedAt+minute;
+          const row={seq:++meta.last,id,day,playerId:run.playerId,name:run.name,version:run.clientVersion};
+          await request(e.add(row));await request(m.put(meta,'s'));return row;
+        });
+      },
+      getStatus(id) {
+        return tx(async (m,e)=>{
+          const row=await request(e.index('id').get(id)); if(!row) return {known:false,accepted:false};
+          const meta=await request(m.get('s'));return {known:true,accepted:row.seq<=meta.ack};
+        });
+      },
+      claim(now,force,owner) {
+        return tx(async(m,e)=>{
+          const meta=await request(m.get('s'));
+          if(!meta || meta.last<=meta.ack || meta.terminal || meta.leaseUntil>now ||
+              (meta.due>now && (!force || meta.failures>0))) return null;
+          const first=meta.ack+1;
+          const rows=await request(e.getAll(keyRange.lowerBound(first),30));
+          if(rows.length===0 || rows[0].seq!==first ||
+              rows.some((row,i)=>row.seq!==first+i)) throw new Error('Start journal has a sequence gap');
+          meta.owner=owner;meta.leaseUntil=now+20_000;
+          await request(m.put(meta,'s'));return {owner,producer:meta.producer,first,rows};
+        });
+      },
+      settle(sent, data, now, random) {
+        return tx(async(m)=>{
+          const s=await request(m.get('s'));if(!s||s.owner!==sent.owner) return false;
+          s.owner=null;s.leaseUntil=0;
+          const ack=data?.accepted_through;
+          if(data?.status==='accepted' && Number.isSafeInteger(ack) && ack>=s.ack && ack<=sent.rows.at(-1).seq) {
+            const progressed=ack>s.ack; const complete=ack>=s.last;
+            const partial=ack<sent.rows.at(-1).seq;
+            s.ack=ack;
+            s.failures=partial?s.failures+1:0;
+            s.due=complete?0:partial?retryAt(now,s.failures,data,random):now+minute;
+            await request(m.put(s,'s'));return progressed;
+          }
+          if(data?.status==='invalid'&&['invalid_input','slot_conflict','receipt_conflict',
+            'receipt_conflict_or_day_before_rollout'].includes(data.reason)) {
+            s.terminal=data.reason;await request(m.put(s,'s'));return false;
+          }
+          s.failures++;s.due=retryAt(now,s.failures,data,random);
+          await request(m.put(s,'s'));return false;
+        });
+      },
+    };
+  }
+  function retryAt(now, attempt, data, random) {
+    const jitter=0.75+Math.max(0,Math.min(1,random()))*0.5;
+    const given=Number(data?.retry_after_seconds);
+    return now+Math.max(jitter*Math.min(15*minute,15_000*2**Math.min(6,attempt)),
+      Number.isFinite(given)?Math.min(3600,Math.max(0,given))*1000:0,
+      data?.status==='disabled'?5*minute:0);
+  }
+  function createReceiptBatchClient({outbox,transport,uuid,now=Date.now,online=()=>true,random=Math.random,onError=()=>{}}) {
+    let active;
+    async function flush(force=false) {
+      if(active||!online()) return active;
+      active=(async()=>{
+        const sent=await outbox.claim(now(),force,uuid()); if(!sent) return false;
+        let reply;
+        try {
+          reply=await transport({
+            p_producer_id:sent.producer,p_from:sent.first,
+            p_runs:sent.rows.map(x=>({run_id:x.id,player_id:x.playerId,
+              display_name:x.name||null,client_version:x.version,play_day:x.day}))
+          });
+        } catch { reply={status:'retry'}; }
+        return outbox.settle(sent,reply,now(),random);
+      })().catch(error=>{onError(error);return false;}).finally(()=>{active=undefined;});
+      return active;
+    }
+    return {
+      append:outbox.append,getStatus:outbox.getStatus,flush,
+      claimLegacy:outbox.claimLegacy,settleLegacy:outbox.settleLegacy,
+      async ensureReceipt(id) {
+        for(let i=0;i<2;i++){
+          const status=await outbox.getStatus(id);
+          if(status.accepted || !status.known) return status.accepted;
+          if(!await flush(true)) break;
+        }
+        return (await outbox.getStatus(id)).accepted;
+      }
+    };
+  }
+
+  function getBatch() {
+    if (!batchPromise) batchPromise = Promise.resolve().then(() => {
+      const uuid = () => crypto.randomUUID();
+      return createReceiptBatchClient({
+        outbox:createReceiptOutbox({indexedDB, keyRange:IDBKeyRange, uuid}),
+        transport: payload => rpc('medjed_start_batch_v1',payload,true),
+        uuid, online: () => navigator.onLine !== false,
+      });
+    }).catch(error => {batchPromise = undefined; throw error;});
+    return batchPromise;
+  }
+  async function enqueueBatch(run) {
+    const batch = await getBatch();
+    await batch.append(run);
+    return batch;
   }
 
   function readPending(key) {
     try { return JSON.parse(get(key)); } catch { return null; }
   }
 
-  async function rpc(route, data = {}) {
+  async function rpc(route, data = {}, keepalive = false) {
     const controller = new AbortController();
     const timeout = setTimeout(() => controller.abort(), 8000);
     try {
@@ -67,10 +250,12 @@
         credentials: 'omit',
         redirect: 'error',
         signal: controller.signal,
+        keepalive,
         body: JSON.stringify(data),
       });
       if (!response.ok) throw Object.assign(new Error('Ranking request failed'), {
-        retryable: response.status >= 500 || [404, 408, 425, 429].includes(response.status),
+        // Gateway/configuration responses do not prove that a saved play is invalid.
+        retryable: true,
       });
       return await response.json();
     } catch (error) {
@@ -88,16 +273,23 @@
     return inFlight.get(id);
   }
 
-  async function send(run) {
-    const key = pendingPrefix + run.id;
+  async function send(run, urgent = true) {
+    const key = pendingKey(run);
     try {
       if (!run.started) {
         await once(starting, run.id, async () => {
+          if (run.batch) {
+            const batch = await enqueueBatch(run);
+            const accepted = (await batch.getStatus(run.id)).accepted ||
+              (urgent && !!run.result && !!run.name && await batch.ensureReceipt(run.id));
+            if (!accepted) throw Object.assign(new Error('Start queued for batching'), {retryable:true});
+          } else {
           const state = await rpc('medjed_start_v1', {
             p_run_id: run.id, p_player_id: run.playerId, p_display_name: run.name || null, p_client_version: run.clientVersion,
           });
           if (state !== 'accepted' && state !== 'duplicate') {
-            throw Object.assign(new Error('Start was not accepted'), { retryable: state === 'limited' });
+            throw Object.assign(new Error('Start was not accepted'), { retryable: state !== 'invalid' });
+          }
           }
           window.dispatchEvent(new Event('medjedstartrecorded'));
         });
@@ -111,29 +303,75 @@
         }));
         if (accepted !== true) throw Object.assign(new Error('Result was not accepted'), { retryable: false });
         forget(key);
-      } else if (!readPending(key)?.result) {
+      } else if (!run.name || !readPending(key)?.result) {
         forget(key);
       }
     } catch (error) {
-      if (!error.retryable) forget(key);
+      if (error.retryable === false) storePending({...run, terminal: true});
       throw error;
     }
   }
 
-  async function flush() {
+  function pendingEntries(prefix) {
     let keys;
-    try { keys = Object.keys(localStorage).filter(key => key.startsWith(pendingPrefix)); } catch { return; }
-    for (const key of keys) {
+    try { keys = Object.keys(localStorage).filter(key => key.startsWith(prefix)); } catch { return []; }
+    return keys.flatMap(key => {
       const run = readPending(key);
-      if (!run || key !== pendingPrefix + run.id || !uuidPattern.test(run.id) ||
-        !uuidPattern.test(run.playerId) || !validName(run.name) ||
-        !Number.isFinite(run.createdAt) || Date.now() - run.createdAt > lifetime) {
-        forget(key);
-        continue;
-      }
-      try { await send(run); } catch (error) { if (error.retryable) break; }
-    }
+      if (!run || run.terminal === true || key !== pendingKey(run) || !uuidPattern.test(run.id) ||
+          !uuidPattern.test(run.playerId) || !validName(run.name) ||
+          !Number.isFinite(run.createdAt) || (run.retryNotBefore ?? 0) > Date.now()) return [];
+      return [run];
+    });
   }
+  async function flushBatch(closing = false) {
+    if (background) return background;
+    const pending = pendingEntries(batchPrefix);
+    if (!batchPromise && !pending.length) return;
+    background = (async () => {
+      const batch = await getBatch();
+      for (const run of pending) if (!run.started) {
+        try {await batch.append(run);} catch { /* leave the initial journal intact */ }
+      }
+      await batch.flush(closing);
+      if (!closing) for (const run of pending) {
+        try {await send(run, false);} catch { /* retained for next confirmation */ }
+      }
+    })().catch(() => {}).finally(() => {background = undefined;});
+    return background;
+  }
+  async function replayOld() {
+    if (replayingOld || navigator.onLine === false) return replayingOld;
+    const [next] = pendingEntries(pendingPrefix).filter(run => run.createdAt <= Date.now()-minute).sort((a,b) => a.createdAt-b.createdAt);
+    if (!next) return;
+    replayingOld = (async () => {
+      const batch = await getBatch();
+      // An IndexedDB claim grants at most one old retry per browser/minute across tabs.
+      // Fresh starts and a result expressly sent by the game don't use this replay gate.
+      if (!await batch.claimLegacy(Date.now())) return;
+      let failed = false;
+      let active = readPending(pendingKey(next));
+      const key = pendingKey(next);
+      try { if (active && !active.terminal) await send(active, false); }
+      catch (error) { 
+        failed = error.retryable !== false;
+        if (failed) {
+          active = readPending(key);
+          if (active && !active.terminal) storePending({
+            ...active, retryNotBefore: Date.now()+2*minute,
+          });
+        }
+      } finally { await batch.settleLegacy(Date.now(), failed); }
+    })().catch(() => {}).finally(() => { replayingOld = undefined; });
+    return replayingOld;
+  }
+  async function flush() {
+    await Promise.all([flushBatch(), replayOld()]);
+  }
+  window.addEventListener('pagehide', () => void flushBatch(true));
+  document.addEventListener('visibilitychange', () => {
+    void flushBatch(document.visibilityState === 'hidden');
+  });
+  setInterval(() => void flush(), 5000);
 
   async function playCount() {
     const [stats] = await rpc('medjed_stats_v1');
