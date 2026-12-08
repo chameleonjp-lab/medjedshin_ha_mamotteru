@@ -149,7 +149,10 @@
           }
           const meta=await request(m.get('s'))??{producer:uuid(),last:0,ack:0,due:0,failures:0};
           if(!uuidV4.test(meta.producer)||meta.last>=max) throw new Error('Invalid or exhausted receipt stream');
-          if(meta.last===meta.ack) meta.due=startedAt+minute;
+          if(meta.last===meta.ack) {
+          // A late journal entry keeps the receiver's wait after a retained receipt.
+          meta.due=meta.failures>0?Math.max(meta.due,startedAt+minute):startedAt+minute;
+        }
           const row={seq:++meta.last,id,day,playerId:run.playerId,name:run.name,version:run.clientVersion};
           await request(e.add(row));await request(m.put(meta,'s'));return row;
         });

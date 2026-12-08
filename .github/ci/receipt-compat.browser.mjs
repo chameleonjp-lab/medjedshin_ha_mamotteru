@@ -46,5 +46,16 @@ try{
  await settle(q,post,{status:'accepted',accepted_through:1},day+306002);
  assert.equal((await status(q,3)).accepted,true);
  assert.equal(await claim(q,day+370000,'empty'),null);
+ await choose(q,['held-last',true]);
+ await append(q,4,day-86400000);
+ const single=await claim(q,day+500000,'single');
+ await settle(q,single,{...invalid(0,1),retry_after_seconds:120},day+500001);
+ assert.equal((await status(q,4)).accepted,false);
+ await append(q,5,day+1000); // A previously open tab delivers a valid older journal now.
+ assert.equal(await claim(q,day+500002,'fast',true),null);
+ assert.equal(await claim(q,day+620000,'almost'),null);
+ const delayed=await claim(q,day+620001,'delayed');
+ assert.equal(delayed.first-delayed.slotBase,1);
+ assert.deepEqual(delayed.rows.map(x=>x.id),[id(5)]);
  console.log('Old halted v1 upgraded, prefix accepted, held ID not ranked, valid named suffix preserved, stale replay ignored.');
 }finally{await browser.close();}
