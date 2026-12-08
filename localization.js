@@ -22,11 +22,15 @@
   const storageKey = 'medjed_language_v1';
 
   function matchLanguage(tag) {
-    if (!tag) return;
-    const [base, regionOrScript] = tag.toLowerCase().split('-');
+    if (typeof tag !== 'string') return;
+    let locale;
+    try { locale = new Intl.Locale(tag.trim().replaceAll('_', '-')); }
+    catch { return; }
+    const base = locale.language;
     if (base === 'pt') return 'pt-BR';
     if (base === 'zh') {
-      return ['hant', 'tw', 'hk', 'mo'].includes(regionOrScript) ? 'zh-Hant' : 'zh-Hans';
+      if (locale.script) return locale.script === 'Hant' ? 'zh-Hant' : 'zh-Hans';
+      return ['TW', 'HK', 'MO'].includes(locale.region) ? 'zh-Hant' : 'zh-Hans';
     }
     if (Object.hasOwn(languages, base)) return base;
   }
