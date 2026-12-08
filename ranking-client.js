@@ -10,6 +10,8 @@
   const batchPrefix = 'medjed_ranking_batch_pending_v1:';
   // Enable only after the receiver and both dated readers are verified.
   const batchEnabled = false;
+  // Enable separately only after verifying the compatible receiver.
+  const batchDiagnosticsEnabled = false;
   let batchPromise;
   let background;
   let replayingOld;
@@ -78,18 +80,32 @@
     if (!Number.isFinite(t) || t<0 || t>253402214399999) throw new TypeError('Invalid start timestamp');
     return new Date(t + 9*60*minute).toISOString().slice(0,10);
   }
-  function createReceiptOutbox({indexedDB, keyRange, uuid, dbName='medjed-start-receipts:v2'}) {
+  function createReceiptOutbox({indexedDB, keyRange, uuid, dbName='medjed-start-receipts:v2', diagnosticsEnabled=batchDiagnosticsEnabled}) {
     let opening;
     const open = async () => {
       if (!opening) {
         opening = (async () => {
-          const q = indexedDB.open(dbName,1);
-          q.onupgradeneeded=()=>{
+          const q = indexedDB.open(dbName,diagnosticsEnabled ? 2 : 1);
+          q.onupgradeneeded=event=>{
             const db=q.result;
+            if (event.oldVersion === 1) {
+              const meta=q.transaction.objectStore('meta');
+              const current=meta.get('s');
+              current.onsuccess=()=>{
+                const state=current.result;
+                if (state?.terminal !== 'receipt_conflict_or_day_before_rollout') return;
+                delete state.terminal;
+                state.failures=Math.max(state.failures,1);
+                meta.put(state,'s');
+              };
+              return;
+            }
             db.createObjectStore('meta');
             db.createObjectStore('entries',{keyPath:'seq'}).createIndex('id','id',{unique:true});
           };
-          return request(q);
+          const db=await request(q);
+          db.onversionchange=()=>{db.close();opening=undefined;};
+          return db;
         })();
       }
       try { return await opening; } catch (e) { opening=undefined; throw e; }
@@ -133,7 +149,10 @@
           }
           const meta=await request(m.get('s'))??{producer:uuid(),last:0,ack:0,due:0,failures:0};
           if(!uuidV4.test(meta.producer)||meta.last>=max) throw new Error('Invalid or exhausted receipt stream');
-          if(meta.last===meta.ack) meta.due=startedAt+minute;
+          if(meta.last===meta.ack) {
+          // A late journal entry keeps the receiver's wait after a retained receipt.
+          meta.due=meta.failures>0?Math.max(meta.due,startedAt+minute):startedAt+minute;
+        }
           const row={seq:++meta.last,id,day,playerId:run.playerId,name:run.name,version:run.clientVersion};
           await request(e.add(row));await request(m.put(meta,'s'));return row;
         });
@@ -141,7 +160,7 @@
       getStatus(id) {
         return tx(async (m,e)=>{
           const row=await request(e.index('id').get(id)); if(!row) return {known:false,accepted:false};
-          const meta=await request(m.get('s'));return {known:true,accepted:row.seq<=meta.ack};
+          const meta=await request(m.get('s'));return {known:true,accepted:row.seq<=meta.ack && !row.held,held:row.held??null};
         });
       },
       claim(now,force,owner) {
@@ -152,23 +171,50 @@
           // Closing/background sends keep the interval after an accepted batch.
           if(force!=='named-result' && Number.isSafeInteger(meta.lastAcceptedAt) && now<meta.lastAcceptedAt+minute) return null;
           const first=meta.ack+1;
-          const rows=await request(e.getAll(keyRange.lowerBound(first),30));
+          const range=meta.retryPrefixThrough===undefined ? keyRange.lowerBound(first) :
+            keyRange.bound(first,meta.retryPrefixThrough);
+          const rows=await request(e.getAll(range,30));
           if(rows.length===0 || rows[0].seq!==first ||
               rows.some((row,i)=>row.seq!==first+i)) throw new Error('Start journal has a sequence gap');
           meta.owner=owner;meta.leaseUntil=now+20_000;
-          await request(m.put(meta,'s'));return {owner,producer:meta.producer,first,rows};
+          await request(m.put(meta,'s'));return {owner,producer:meta.producer,first,slotBase:meta.slotBase??0,rows};
         });
       },
       settle(sent, data, now, random) {
-        return tx(async(m)=>{
-          const s=await request(m.get('s'));if(!s||s.owner!==sent.owner) return false;
+        return tx(async(m,e)=>{
+          const s=await request(m.get('s'));if(!s||s.owner!==sent.owner||s.producer!==sent.producer) return false;
           s.owner=null;s.leaseUntil=0;
-          const ack=data?.accepted_through;
+          const translated=value=>Number.isSafeInteger(value) && value>=0 ? value+(s.slotBase??0) : NaN;
+          const ack=translated(data?.accepted_through);
+          const rejected=translated(data?.rejected_slot);
+          const dayRejected=diagnosticsEnabled && data?.status==='invalid' &&
+            data.reason==='receipt_conflict_or_day_before_rollout' && data.rejection_kind==='day_before_rollout';
+          if (dayRejected && ack===s.ack && rejected===s.ack+1 && sent.rows[0]?.seq===rejected) {
+            // Keep the original receipt but do not classify it as accepted or unlock a result.
+            await request(e.put({...sent.rows[0],held:'day_before_rollout'}));
+            s.slotBase=rejected;
+            s.ack=rejected;
+            s.producer=uuid();
+            delete s.retryPrefixThrough;
+            s.failures=1;
+            s.due=Math.max(now+minute,retryAt(now,1,data,random));
+            await request(m.put(s,'s'));
+            return false;
+          }
+          if (dayRejected && Number.isSafeInteger(rejected) && rejected>s.ack+1 &&
+              rejected<=sent.rows.at(-1).seq && Number.isSafeInteger(ack) && ack>=s.ack && ack<rejected) {
+            s.retryPrefixThrough=rejected-1;
+            s.failures=1;
+            s.due=Math.max(now+minute,retryAt(now,1,data,random));
+            await request(m.put(s,'s'));
+            return false;
+          }
           if(data?.status==='accepted' && Number.isSafeInteger(ack) && ack>=s.ack && ack<=sent.rows.at(-1).seq) {
             const progressed=ack>s.ack; const complete=ack>=s.last;
             const partial=ack<sent.rows.at(-1).seq;
             if(progressed) s.lastAcceptedAt=now;
             s.ack=ack;
+            if(s.retryPrefixThrough===ack) delete s.retryPrefixThrough;
             s.failures=partial?s.failures+1:0;
             s.due=complete?0:partial?retryAt(now,s.failures,data,random):now+minute;
             await request(m.put(s,'s'));return progressed;
@@ -199,7 +245,7 @@
         let reply;
         try {
           reply=await transport({
-            p_producer_id:sent.producer,p_from:sent.first,
+            p_producer_id:sent.producer,p_from:sent.first-sent.slotBase,
             p_runs:sent.rows.map(x=>({run_id:x.id,player_id:x.playerId,
               display_name:x.name||null,client_version:x.version,play_day:x.day}))
           });
@@ -214,7 +260,7 @@
       async ensureReceipt(id) {
         for(let i=0;i<2;i++){
           const status=await outbox.getStatus(id);
-          if(status.accepted || !status.known) return status.accepted;
+          if(status.accepted || !status.known || status.held) return status.accepted;
           if(!await flush('named-result')) break;
         }
         return (await outbox.getStatus(id)).accepted;
@@ -283,7 +329,9 @@
         await once(starting, run.id, async () => {
           if (run.batch) {
             const batch = await enqueueBatch(run);
-            const accepted = (await batch.getStatus(run.id)).accepted ||
+            const status=await batch.getStatus(run.id);
+            if (status.held) throw Object.assign(new Error('Start retained before batch rollout'), {retryable:false});
+            const accepted = status.accepted ||
               (urgent && !!run.result && !!run.name && await batch.ensureReceipt(run.id));
             if (!accepted) throw Object.assign(new Error('Start queued for batching'), {retryable:true});
           } else {
