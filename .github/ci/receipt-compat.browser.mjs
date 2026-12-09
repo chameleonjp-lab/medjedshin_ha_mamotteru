@@ -58,4 +58,40 @@ try{
  assert.equal(delayed.first-delayed.slotBase,1);
  assert.deepEqual(delayed.rows.map(x=>x.id),[id(5)]);
  console.log('Old halted v1 upgraded, prefix accepted, held ID not ranked, valid named suffix preserved, stale replay ignored.');
+ await choose(q,['partial-progress',true]);
+ for(let n=100;n<138;n++) await append(q,n,day);
+ let t=day+700000;
+ let frame=await claim(q,t,'partial-a');
+ assert.equal(frame.rows.length,30);
+ await settle(q,frame,{status:'accepted',accepted_through:1,retry_after_seconds:90},t);
+ assert.equal(await claim(q,t+89999,'early',true),null);
+ t+=90000;
+ frame=await claim(q,t,'partial-b');
+ assert.equal(frame.first,2);
+ await settle(q,frame,{status:'accepted',accepted_through:2},t);
+ assert.equal(await claim(q,t+59999,'interval',true),null);
+ t+=60000;
+ frame=await claim(q,t,'partial-c');
+ assert.ok(frame,'positive partial ACK must not escalate the normal one-minute interval');
+ assert.equal(frame.first,3);
+ await settle(q,frame,{status:'accepted',accepted_through:3},t);
+ assert.ok(await claim(q,t+60000,'partial-d'),'repeated positive partial ACKs must not grow the retry interval');
+ await choose(q,['no-progress',true]);
+ for(let n=200;n<238;n++) await append(q,n,day);
+ t+=240000;
+ frame=await claim(q,t,'zero-initial');
+ await settle(q,frame,{status:'accepted',accepted_through:2},t);
+ t+=60000;
+ frame=await claim(q,t,'zero-start');
+ for (const interval of [60000,120000,240000]) {
+  await settle(q,frame,{status:'accepted',accepted_through:2},t);
+  assert.equal(await claim(q,t+interval-1,'no-progress-early',true),null);
+  t+=interval;
+  frame=await claim(q,t,'no-progress-next'); assert.equal(frame.first,3);
+ }
+ await settle(q,frame,{status:'accepted',accepted_through:3},t);
+ frame=await claim(q,t+60000,'progress-resets-backoff');
+ assert.equal(frame.first,4);
+ assert.equal((await status(q,203)).accepted,false);
+ console.log('Partial ACK pacing, server floor, zero-progress retry and unsent receipts verified.');
 }finally{await browser.close();}
