@@ -215,7 +215,7 @@
             if(progressed) s.lastAcceptedAt=now;
             s.ack=ack;
             if(s.retryPrefixThrough===ack) delete s.retryPrefixThrough;
-            s.failures=partial?s.failures+1:0;
+            s.failures=partial?(progressed?1:s.failures+1):0;
             s.due=complete?0:partial?retryAt(now,s.failures,data,random):now+minute;
             await request(m.put(s,'s'));return progressed;
           }
