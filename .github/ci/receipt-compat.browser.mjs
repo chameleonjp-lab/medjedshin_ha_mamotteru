@@ -117,7 +117,36 @@ try{
   const statuses=await Promise.all([401,402,403].map(n=>status(q,n)));
   assert.deepEqual(statuses.map(s=>s.known),[true,true,true]);
   assert.deepEqual(statuses.map(s=>s.accepted),expected,variant+' committed-prefix acknowledgement');
-  assert.equal(await claim(q,day+900000,'cannot-replay-conflict',true),null);
+  if (variant==='valid') {
+   assert.equal(statuses[1].held,'receipt_conflict');
+   assert.equal(await claim(q,day+760000,'too-early',true),null);
+   const follow=await claim(q,day+760001,'other-tab-retry');
+   assert.ok(follow,'independent suffix should remain sendable');
+   assert.notEqual(follow.producer,packet.producer);
+   assert.equal(follow.first-follow.slotBase,1);
+   assert.deepEqual(follow.rows.map(r=>[r.id,r.day,r.playerId,r.name]),[[id(403),'2026-12-07',id(99),'fixture']]);
+   await settle(q,packet,{status:'accepted',accepted_through:3},day+760001);
+   assert.equal((await status(q,403)).accepted,false);
+   await settle(q,follow,{status:'accepted',accepted_through:1},day+760002);
+   assert.equal((await status(q,403)).accepted,true);
+   assert.deepEqual(await status(q,402),{known:true,accepted:false,held:'receipt_conflict'});
+  } else {
+   assert.equal(await claim(q,day+900000,'cannot-replay-conflict',true),null);
+  }
  }
+
+ await choose(q,['conflict-first',true]);
+ await append(q,501,day);
+ await append(q,502,day+61_000);
+ const firstConflict=await claim(q,day+900000,'first-conflict');
+ await settle(q,firstConflict,{status:'invalid',reason:'receipt_conflict',accepted_through:0,rejection_kind:'receipt_conflict',rejected_slot:1,retry_after_seconds:90},day+900001);
+ assert.equal((await status(q,501)).held,'receipt_conflict');
+ assert.equal(await claim(q,day+990000,'before-server-floor',true),null);
+ const afterFirst=await claim(q,day+990001,'after-server-floor');
+ assert.equal(afterFirst.first-afterFirst.slotBase,1);
+ assert.deepEqual(afterFirst.rows.map(row=>[row.id,row.day]),[[id(502),'2026-12-08']]);
+ await settle(q,afterFirst,{status:'accepted',accepted_through:1},day+990002);
+ assert.equal((await status(q,502)).accepted,true);
+ assert.equal((await status(q,501)).accepted,false);
  console.log('Mixed committed prefix and receipt conflict: only a verified prefix unlocks ranking.');
 }finally{await browser.close();}

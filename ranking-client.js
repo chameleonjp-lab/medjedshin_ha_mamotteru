@@ -221,13 +221,23 @@
           }
           if(data?.status==='invalid'&&['invalid_input','slot_conflict','receipt_conflict',
             'receipt_conflict_or_day_before_rollout'].includes(data.reason)) {
-            // A diagnosed conflict can follow a prefix committed by the receiver.
-            // Do not confirm the conflicting record or reopen a conflicting stream.
+            // Only the diagnosed, immediately rejected entry may be held.
+            // Rotate the sequence, not the individual IDs, dates, or identities.
             if (diagnosticsEnabled && data.reason==='receipt_conflict' &&
                 data.rejection_kind==='receipt_conflict' && Number.isSafeInteger(ack) &&
-                ack>s.ack && rejected===ack+1 && sent.rows.some(row=>row.seq===rejected)) {
-              s.ack=ack;
-              s.lastAcceptedAt=now;
+                ack>=s.ack && rejected===ack+1 && sent.rows[0]?.seq===s.ack+1 &&
+                sent.rows.some(row=>row.seq===rejected)) {
+              const blocked=sent.rows.find(row=>row.seq===rejected);
+              await request(e.put({...blocked,held:'receipt_conflict'}));
+              if (ack>s.ack) s.lastAcceptedAt=now;
+              s.slotBase=rejected;
+              s.ack=rejected;
+              s.producer=uuid();
+              delete s.retryPrefixThrough;
+              s.failures=1;
+              s.due=Math.max(now+minute,retryAt(now,1,data,random));
+              await request(m.put(s,'s'));
+              return false;
             }
             s.terminal=data.reason;await request(m.put(s,'s'));return false;
           }
@@ -338,7 +348,7 @@
           if (run.batch) {
             const batch = await enqueueBatch(run);
             const status=await batch.getStatus(run.id);
-            if (status.held) throw Object.assign(new Error('Start retained before batch rollout'), {retryable:false});
+            if (status.held) throw Object.assign(new Error('Start retained for review: '+status.held), {retryable:false});
             const accepted = status.accepted ||
               (urgent && !!run.result && !!run.name && await batch.ensureReceipt(run.id));
             if (!accepted) throw Object.assign(new Error('Start queued for batching'), {retryable:true});
