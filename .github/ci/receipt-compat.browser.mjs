@@ -87,11 +87,19 @@ try{
   await settle(q,frame,{status:'accepted',accepted_through:2},t);
   assert.equal(await claim(q,t+interval-1,'no-progress-early',true),null);
   t+=interval;
-  frame=await claim(q,t,'no-progress-next'); assert.equal(frame.first,3);
+  if (interval===120000) {
+   await q.reload(); await choose(q,['no-progress',true]);
+  }
+  frame=await claim(q,t,'no-progress-next');
+  assert.ok(frame,'retry deadline survives reopening');
+  assert.equal(frame.first,3);
+  assert.equal(frame.rows[0].id,id(202));
  }
  await settle(q,frame,{status:'accepted',accepted_through:3},t);
  frame=await claim(q,t+60000,'progress-resets-backoff');
  assert.equal(frame.first,4);
+ assert.equal(frame.rows[0].id,id(203));
+ assert.equal((await status(q,202)).accepted,true);
  assert.equal((await status(q,203)).accepted,false);
  console.log('Partial ACK pacing, server floor, zero-progress retry and unsent receipts verified.');
 }finally{await browser.close();}
