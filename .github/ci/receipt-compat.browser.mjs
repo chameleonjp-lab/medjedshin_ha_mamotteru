@@ -102,4 +102,22 @@ try{
  assert.equal((await status(q,202)).accepted,true);
  assert.equal((await status(q,203)).accepted,false);
  console.log('Partial ACK pacing, server floor, zero-progress retry and unsent receipts verified.');
+
+ for (const [variant,response,expected] of [
+  ['valid',{status:'invalid',reason:'receipt_conflict',accepted_through:1,rejection_kind:'receipt_conflict',rejected_slot:2},[true,false,false]],
+  ['mismatch',{status:'invalid',reason:'receipt_conflict',accepted_through:2,rejection_kind:'receipt_conflict',rejected_slot:2},[false,false,false]],
+  ['out-of-bounds',{status:'invalid',reason:'receipt_conflict',accepted_through:3,rejection_kind:'receipt_conflict',rejected_slot:4},[false,false,false]],
+  ['undocumented',{status:'invalid',reason:'receipt_conflict',accepted_through:1},[false,false,false]],
+ ]) {
+  await choose(q,['mixed-server-ack-'+variant,true]);
+  for(const n of [401,402,403]) await append(q,n,day);
+  const packet=await claim(q,day+700000,'mixed-'+variant);
+  await settle(q,packet,response,day+700001);
+  await q.reload();await choose(q,['mixed-server-ack-'+variant,true]);
+  const statuses=await Promise.all([401,402,403].map(n=>status(q,n)));
+  assert.deepEqual(statuses.map(s=>s.known),[true,true,true]);
+  assert.deepEqual(statuses.map(s=>s.accepted),expected,variant+' committed-prefix acknowledgement');
+  assert.equal(await claim(q,day+900000,'cannot-replay-conflict',true),null);
+ }
+ console.log('Mixed committed prefix and receipt conflict: only a verified prefix unlocks ranking.');
 }finally{await browser.close();}

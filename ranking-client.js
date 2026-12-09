@@ -221,6 +221,14 @@
           }
           if(data?.status==='invalid'&&['invalid_input','slot_conflict','receipt_conflict',
             'receipt_conflict_or_day_before_rollout'].includes(data.reason)) {
+            // A diagnosed conflict can follow a prefix committed by the receiver.
+            // Do not confirm the conflicting record or reopen a conflicting stream.
+            if (diagnosticsEnabled && data.reason==='receipt_conflict' &&
+                data.rejection_kind==='receipt_conflict' && Number.isSafeInteger(ack) &&
+                ack>s.ack && rejected===ack+1 && sent.rows.some(row=>row.seq===rejected)) {
+              s.ack=ack;
+              s.lastAcceptedAt=now;
+            }
             s.terminal=data.reason;await request(m.put(s,'s'));return false;
           }
           s.failures++;s.due=retryAt(now,s.failures,data,random);
