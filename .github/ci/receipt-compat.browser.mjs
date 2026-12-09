@@ -149,4 +149,27 @@ try{
  assert.equal((await status(q,502)).accepted,true);
  assert.equal((await status(q,501)).accepted,false);
  console.log('Mixed committed prefix and receipt conflict: only a verified prefix unlocks ranking.');
+
+ await choose(q,['rollback-reader',true]);
+ await append(q,601,day);await append(q,602,day+61000);
+ const initialRollback=await claim(q,day+150000,'before-rollback');
+ await settle(q,initialRollback,{status:'accepted',accepted_through:1},day+150001);
+ await q.reload();
+ const staleError=await q.evaluate(() => new Promise(resolve=>{
+  const opening=indexedDB.open('rollback-reader',1);
+  opening.onerror=()=>resolve(opening.error.name);
+  opening.onsuccess=()=>{opening.result.close();resolve('opened')};
+ }));
+ assert.equal(staleError,'VersionError','legacy bundles require the compatible reader');
+ await choose(q,['rollback-reader',false]);
+ assert.equal((await status(q,601)).accepted,true);
+ assert.equal((await status(q,602)).accepted,false);
+ const resumed=await claim(q,day+210001,'after-rollback');
+ assert.equal(resumed.producer,initialRollback.producer);
+ assert.deepEqual(resumed.rows.map(r=>[r.id,r.day]),[[id(602),'2026-12-08']]);
+ await settle(q,resumed,{status:'accepted',accepted_through:2},day+210002);
+ assert.equal((await status(q,602)).accepted,true);
+ assert.equal(await claim(q,day+300000,'no-duplicate'),null);
+ assert.equal(await q.evaluate(async now=>box.claimLegacy(now),day+300000),true);
+ console.log('Versionless OFF reader can recover both journals after a v2 open; stale v1 still fails safely.');
 }finally{await browser.close();}

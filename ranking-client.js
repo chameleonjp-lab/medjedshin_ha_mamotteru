@@ -85,7 +85,8 @@
     const open = async () => {
       if (!opening) {
         opening = (async () => {
-          const q = indexedDB.open(dbName,diagnosticsEnabled ? 2 : 1);
+          // With diagnostics disabled, read the existing schema rather than downgrading it.
+          const q = diagnosticsEnabled ? indexedDB.open(dbName,2) : indexedDB.open(dbName);
           q.onupgradeneeded=event=>{
             const db=q.result;
             if (event.oldVersion === 1) {
