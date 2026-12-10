@@ -66,6 +66,8 @@ jobs:
           export PLAYWRIGHT_MODULE="$RUNNER_TEMP/medjed-browser/node_modules/playwright"
           node .github/ci/receipt-compat.browser.mjs chromium
           node .github/ci/receipt-compat.browser.mjs webkit
+          node .github/ci/start-rollback.browser.mjs chromium
+          node .github/ci/start-rollback.browser.mjs webkit
 
   deploy:
     needs: [validate, receipt-recovery]
