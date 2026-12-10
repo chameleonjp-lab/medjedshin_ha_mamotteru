@@ -50,8 +50,27 @@ jobs:
           name: ${{ steps.artifact.outputs.name }}
           path: public
 
+  receipt-recovery:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    container:
+      image: mcr.microsoft.com/playwright:v1.62.1-noble@sha256:dcc5531e97840b9b5e794f2814476b21571c5124a3fca2267d73041f56e7580e
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Verify isolated start receipt recovery in both browsers
+        shell: bash
+        run: |
+          npm install --prefix "$RUNNER_TEMP/medjed-browser" --ignore-scripts --no-audit --no-fund --no-package-lock playwright@1.62.1
+          export PLAYWRIGHT_MODULE="$RUNNER_TEMP/medjed-browser/node_modules/playwright"
+          node .github/ci/receipt-compat.browser.mjs chromium
+          node .github/ci/receipt-compat.browser.mjs webkit
+          node .github/ci/start-rollback.browser.mjs chromium
+          node .github/ci/start-rollback.browser.mjs webkit
+
   deploy:
-    needs: validate
+    needs: [validate, receipt-recovery]
     if: github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
     runs-on: ubuntu-latest
     timeout-minutes: 15

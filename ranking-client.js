@@ -14,6 +14,8 @@
   const batchDiagnosticsEnabled = false;
   let batchPromise;
   let background;
+  let nextOutboxProbeAt = 0;
+  const receiptDb = 'medjed-start-receipts:v2';
   let replayingOld;
   const uuidPattern = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
   const forbiddenNameCharacters = /[\u0000-\u001f\u007f-\u009f\u061c\u200b\u200e\u200f\u202a-\u202e\u2060\u2066-\u2069]/u;
@@ -80,7 +82,7 @@
     if (!Number.isFinite(t) || t<0 || t>253402214399999) throw new TypeError('Invalid start timestamp');
     return new Date(t + 9*60*minute).toISOString().slice(0,10);
   }
-  function createReceiptOutbox({indexedDB, keyRange, uuid, dbName='medjed-start-receipts:v2', diagnosticsEnabled=batchDiagnosticsEnabled}) {
+  function createReceiptOutbox({indexedDB, keyRange, uuid, dbName=receiptDb, diagnosticsEnabled=batchDiagnosticsEnabled}) {
     let opening;
     const open = async () => {
       if (!opening) {
@@ -393,11 +395,36 @@
       return [run];
     });
   }
+  function hasStoredBatchStarts() {
+    return new Promise(resolve => {
+      let opening;
+      try { opening = indexedDB.open(receiptDb); } catch { resolve(false); return; }
+      // Do not create the journal in browsers that never enrolled a start.
+      opening.onupgradeneeded = () => opening.transaction.abort();
+      opening.onerror = opening.onblocked = () => resolve(false);
+      opening.onsuccess = () => {
+        const db = opening.result;
+        if (!db.objectStoreNames.contains('meta')) { db.close(); resolve(false); return; }
+        const tx = db.transaction('meta', 'readonly');
+        const query = tx.objectStore('meta').get('s');
+        tx.onabort = tx.onerror = () => { db.close(); resolve(false); };
+        tx.oncomplete = () => {
+          const row = query.result;
+          db.close();
+          resolve(Number.isSafeInteger(row?.last) && Number.isSafeInteger(row?.ack) && row.last > row.ack && !row.terminal);
+        };
+      };
+    });
+  }
   async function flushBatch(closing = false) {
     if (background) return background;
     const pending = pendingEntries(batchPrefix);
-    if (!batchPromise && !pending.length) return;
+    if (!batchPromise && !pending.length && Date.now() < nextOutboxProbeAt) return;
     background = (async () => {
+      if (!batchPromise && !pending.length) {
+        nextOutboxProbeAt = Date.now() + 60_000;
+        if (!await hasStoredBatchStarts()) return;
+      }
       const batch = await getBatch();
       for (const run of pending) if (!run.started) {
         try {await batch.append(run);} catch { /* leave the initial journal intact */ }

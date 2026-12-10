@@ -1,12 +1,15 @@
 import assert from 'node:assert/strict';
 import {createRequire} from 'node:module';
 import {readFile} from 'node:fs/promises';
-const {chromium}=createRequire(import.meta.url)(process.env.PLAYWRIGHT_MODULE || 'playwright');
+const browsers=createRequire(import.meta.url)(process.env.PLAYWRIGHT_MODULE || 'playwright');
+const engine=process.argv[2] || 'chromium';
+assert.ok(['chromium','webkit'].includes(engine));
 const source=(await readFile(new URL('../../ranking-client.js',import.meta.url),'utf8')).replace('  async function playCount()', '  window.makeBox=(dbName,diagnosticsEnabled)=>createReceiptOutbox({dbName,diagnosticsEnabled,indexedDB,keyRange:IDBKeyRange,uuid:()=>crypto.randomUUID()});\n  async function playCount()');
-const browser=await chromium.launch({...(process.env.CHROMIUM_PATH?{executablePath:process.env.CHROMIUM_PATH}:{}),args:['--no-sandbox']});
+const browser=await browsers[engine].launch(engine==='chromium'?{...(process.env.CHROMIUM_PATH?{executablePath:process.env.CHROMIUM_PATH}:{}),args:['--no-sandbox']}:undefined);
 try{
  const ctx=await browser.newContext({serviceWorkers:'block'});
- await ctx.route('**/*',r=>{const u=new URL(r.request().url());if(u.origin!=='https://medjed.test')return r.abort('blockedbyclient');
+ const outside=[];
+ await ctx.route('**/*',r=>{const u=new URL(r.request().url());if(u.origin!=='https://medjed.test'){outside.push(u.origin);return r.abort('blockedbyclient');}
  if(u.pathname==='/candidate.js')return r.fulfill({body:source,contentType:'application/javascript'});
  return r.fulfill({body:'<script src="/candidate.js"></script>',contentType:'text/html'});});
  const p=await ctx.newPage(),q=await ctx.newPage();
@@ -161,15 +164,19 @@ try{
   opening.onsuccess=()=>{opening.result.close();resolve('opened')};
  }));
  assert.equal(staleError,'VersionError','legacy bundles require the compatible reader');
- await choose(q,['rollback-reader',false]);
- assert.equal((await status(q,601)).accepted,true);
- assert.equal((await status(q,602)).accepted,false);
- const resumed=await claim(q,day+210001,'after-rollback');
+ await q.close();
+ const reopened=await ctx.newPage();
+ await reopened.goto('https://medjed.test/');
+ await choose(reopened,['rollback-reader',false]);
+ assert.equal((await status(reopened,601)).accepted,true);
+ assert.equal((await status(reopened,602)).accepted,false);
+ const resumed=await claim(reopened,day+210001,'after-rollback');
  assert.equal(resumed.producer,initialRollback.producer);
  assert.deepEqual(resumed.rows.map(r=>[r.id,r.day]),[[id(602),'2026-12-08']]);
- await settle(q,resumed,{status:'accepted',accepted_through:2},day+210002);
- assert.equal((await status(q,602)).accepted,true);
- assert.equal(await claim(q,day+300000,'no-duplicate'),null);
- assert.equal(await q.evaluate(async now=>box.claimLegacy(now),day+300000),true);
+ await settle(reopened,resumed,{status:'accepted',accepted_through:2},day+210002);
+ assert.equal((await status(reopened,602)).accepted,true);
+ assert.equal(await claim(reopened,day+300000,'no-duplicate'),null);
+ assert.equal(await reopened.evaluate(async now=>box.claimLegacy(now),day+300000),true);
+ assert.deepEqual(outside,[],'compatibility fixture must not request external origins');
  console.log('Versionless OFF reader can recover both journals after a v2 open; stale v1 still fails safely.');
 }finally{await browser.close();}
