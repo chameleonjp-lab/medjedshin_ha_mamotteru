@@ -1,9 +1,11 @@
 import assert from 'node:assert/strict';
 import {createRequire} from 'node:module';
 import {readFile} from 'node:fs/promises';
-const {chromium}=createRequire(import.meta.url)(process.env.PLAYWRIGHT_MODULE || 'playwright');
+const browsers=createRequire(import.meta.url)(process.env.PLAYWRIGHT_MODULE || 'playwright');
+const engine=process.argv[2] || 'chromium';
+assert.ok(['chromium','webkit'].includes(engine));
 const source=(await readFile(new URL('../../ranking-client.js',import.meta.url),'utf8')).replace('  async function playCount()', '  window.makeBox=(dbName,diagnosticsEnabled)=>createReceiptOutbox({dbName,diagnosticsEnabled,indexedDB,keyRange:IDBKeyRange,uuid:()=>crypto.randomUUID()});\n  async function playCount()');
-const browser=await chromium.launch({...(process.env.CHROMIUM_PATH?{executablePath:process.env.CHROMIUM_PATH}:{}),args:['--no-sandbox']});
+const browser=await browsers[engine].launch(engine==='chromium'?{...(process.env.CHROMIUM_PATH?{executablePath:process.env.CHROMIUM_PATH}:{}),args:['--no-sandbox']}:undefined);
 try{
  const ctx=await browser.newContext({serviceWorkers:'block'});
  await ctx.route('**/*',r=>{const u=new URL(r.request().url());if(u.origin!=='https://medjed.test')return r.abort('blockedbyclient');
