@@ -103,7 +103,7 @@ try {
   assert.equal(sent[0].p_runs[0].run_id,saved.id);
   assert.equal(sent[0].p_runs[0].play_day,'2026-12-10','reopening crossed midnight but preserves origin day');
   assert.equal((await state(returning)).last,1,'returning to title did not count a second play');
-  assert.equal((await state(returning)).entries.length,0,'accepted entry was durably removed');
+  assert.deepEqual((await state(returning)).entries.map(({id,seq})=>[id,seq]),[[saved.id,1]],'keep the accepted ID so a later result still has a receipt');
   await returning.close();
   const again=await context.newPage();
   await again.goto(origin+'/?graphics=light&returning=1');
@@ -111,7 +111,7 @@ try {
   const acknowledged=await state(again);
   assert.equal(acknowledged.ack,1,'accepted cursor survives another close and reopen');
   assert.equal(acknowledged.last,1);
-  assert.deepEqual(acknowledged.entries,[]);
+  assert.deepEqual(acknowledged.entries.map(({id,seq})=>[id,seq]),[[saved.id,1]]);
   assert.equal(sent.length,1,'second reopening does not replay an acknowledged start');
   assert.deepEqual(otherWrites,[]);
   console.log('Actual Medjed entry: title 0, start 1, entry OFF recovers IndexedDB-only receipt once, preserving JST date.');
