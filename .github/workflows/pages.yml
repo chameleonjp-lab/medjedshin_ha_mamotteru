@@ -69,6 +69,7 @@ jobs:
           node .github/ci/receipt-compat.browser.mjs webkit
           node .github/ci/start-rollback.browser.mjs chromium
           node .github/ci/start-rollback.browser.mjs webkit
+          node .github/ci/start-entry.browser.mjs
 
   deploy:
     needs: [validate, receipt-recovery]
