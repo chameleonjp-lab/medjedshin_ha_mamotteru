@@ -6,10 +6,14 @@ const {chromium}=createRequire(import.meta.url)(process.env.PLAYWRIGHT_MODULE||'
 const browser=await chromium.launch({args:['--no-sandbox','--use-angle=swiftshader','--enable-unsafe-swiftshader']});
 const root=new URL('../../',import.meta.url);
 const base='https://medjed-legacy.test';
+const rpcOrigin='https://medjed-fake-rpc.test';
 const createdAt=Date.parse('2026-12-10T14:59:59Z');
 const dbName='medjed-legacy-pending:v1';
 const source=await readFile(new URL('ranking-client.js',root),'utf8');
 assert.match(source,/const batchEnabled = false;/);
+const isolatedSource=source.replace(/https:\/\/[a-z0-9]+\.supabase\.co/g,rpcOrigin);
+assert.ok(isolatedSource!==source&&!isolatedSource.includes('.supabase.co'));
+
 const mime={html:'text/html',js:'text/javascript',json:'application/json',png:'image/png',webp:'image/webp'};
 const headers={'Access-Control-Allow-Origin':base,'Access-Control-Allow-Headers':'content-type,apikey,accept',
  'Access-Control-Allow-Methods':'POST,OPTIONS','Access-Control-Expose-Headers':'Retry-After'};
@@ -31,18 +35,18 @@ const readRows=page=>page.evaluate(name=>new Promise(resolve=>{
 }),dbName);
 
 try {
- for (const [name, late] of [['',false],['Fixture Player',false],['',true]]) {
+ for (const [name, late, denyAfterSave] of [['',false,false],['Fixture Player',false,false],['',true,false],['',false,true]]) {
   const context=await browser.newContext({serviceWorkers:'block',locale:'ja-JP',viewport:{width:900,height:700}});
   const sent=[], unrelated=[];
   let releaseFirst;
   const firstResponse=new Promise(resolve=>{releaseFirst=resolve;});
   try {
-   await context.addInitScript(({t,late})=>{
+   await context.addInitScript(({t,late,denyAfterSave})=>{
     const phase=new URLSearchParams(location.search).get('phase');
     Date.now=()=>t+(phase==='early'?65000:phase==='recover'?125000:0);
     const put=Storage.prototype.setItem;
     Storage.prototype.setItem=function(k,v){
-     if(k.startsWith('medjed_ranking_pending_v1:'))throw new DOMException('test storage denied','QuotaExceededError');
+     if(k.startsWith('medjed_ranking_pending_v1:')&&(!denyAfterSave||window.rejectPendingUpdates))throw new DOMException('test storage denied','QuotaExceededError');
      return put.call(this,k,v);
     };
     // Keep the original response in flight while two separately opened fixture tabs advance time.
@@ -52,17 +56,17 @@ try {
     }
     const timer=window.setInterval;
     window.setInterval=(fn,delay,...args)=>delay===5000?0:timer(fn,delay,...args);
-   },{t:createdAt,late});
+   },{t:createdAt,late,denyAfterSave});
    await context.route('**/*',async route=>{
     const rq=route.request(),url=new URL(rq.url());
     if(url.origin===base&&rq.method()==='GET'){
      const f=url.pathname==='/'?'index.html':url.pathname.slice(1);
      if(!/^(?:index\.html|localization\.js|translations\.js|ranking-client\.js|(?:assets|vendor)\/[\w./-]+)$/.test(f)||f.includes('..'))return route.abort();
-     try{return await route.fulfill({contentType:mime[f.split('.').at(-1)]||'application/octet-stream',body:await readFile(new URL(f,root))});}
+     try{return await route.fulfill({contentType:mime[f.split('.').at(-1)]||'application/octet-stream',body:f==='ranking-client.js'?isolatedSource:await readFile(new URL(f,root))});}
      catch(e){if(e.code!=='ENOENT')throw e;return route.fulfill({status:404});}
     }
     const rpc=url.pathname.match(/^\/rest\/v1\/rpc\/(medjed_stats_v1|medjed_start_v1)$/)?.[1];
-    if(!rpc||!['POST','OPTIONS'].includes(rq.method())){
+    if(url.origin!==rpcOrigin||!rpc||!['POST','OPTIONS'].includes(rq.method())){
      if(rq.method()==='POST')unrelated.push(url.pathname);
      return route.abort('blockedbyclient');
     }
@@ -70,6 +74,12 @@ try {
     if(rpc==='medjed_stats_v1')return route.fulfill({json:[{total_play_count:17}],headers});
     sent.push(rq.postDataJSON());
     if(sent.length===1){
+     if(denyAfterSave){
+      await rq.frame().page().evaluate(id=>{
+       if(!localStorage.getItem('medjed_ranking_pending_v1:'+id))throw Error('initial save must exist');
+       window.rejectPendingUpdates=true;
+      },sent[0].p_run_id);
+     }
      if(late) await firstResponse;
      return route.fulfill({status:503,body:'fixture temporary failure',headers:{...headers,'Retry-After':'120'}});
     }
