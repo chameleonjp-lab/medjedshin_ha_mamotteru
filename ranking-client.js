@@ -181,9 +181,12 @@
     const record=mergePending(run,prior);
     const shadow=legacyShadow.get(key);
     const stored=!shadow && set(key,JSON.stringify(record));
-    if (!run.batch && ((!stored && fresh) || (shadow && sameLegacyStart(run,shadow)))) {
+    // Writes may be refused after an initial LocalStorage save. Promote only
+    // the same still-pending receipt, not a row already consumed by another tab.
+    const needsBackup = !stored && !shadow && (fresh || sameLegacyStart(run,prior));
+    if (!run.batch && (needsBackup || sameLegacyStart(run,shadow))) {
       legacyShadow.set(key,record);
-      void queueLegacyBackup(record,key,fresh?'create':'update');
+      void queueLegacyBackup(record,key,needsBackup?'create':'update');
     }
   }
 
