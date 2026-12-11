@@ -34,6 +34,7 @@
   // Use a separate journal only if the legacy LocalStorage write fails.
   const legacyBackupName = 'medjed-legacy-pending:v1';
   const legacyShadow = new Map();
+  const localRecovery = new Map();
   const legacyWrites = new Map();
   let legacyCache;
   let legacyOpen;
@@ -100,7 +101,11 @@
     legacyWrites.set(key,pending);
     void pending.then(ok=>{
       if(legacyWrites.get(key)===pending) legacyWrites.delete(key);
-      if(ok) { if(op==='remove') backupOnDisk.delete(key); else backupOnDisk.add(key); }
+      if(ok) {
+        if(op==='remove') backupOnDisk.delete(key);
+        else backupOnDisk.add(key);
+        localRecovery.delete(key);
+      }
       if(!ok && op==='create' && legacyShadow.get(key)?.id===row.id) {
         window.dispatchEvent(new Event('medjedstartstorageblocked'));
       }
@@ -139,6 +144,7 @@
   }
 
   async function forgetPending(run,key) {
+    localRecovery.delete(key);
     try { localStorage.removeItem(key); } catch {}
     const saved=legacyShadow.get(key);
     if (saved && sameLegacyStart(run,saved)) {
@@ -174,6 +180,21 @@
   }
 
   function pendingKey(run) {return (run.batch ? batchPrefix : pendingPrefix) + run.id;}
+  // Protect fresh starts while there is still a live tab. Do not migrate
+  // old journal rows or recreate a primary receipt another tab consumed.
+  function recoverLegacyPrimary() {
+    for (const [key, written] of localRecovery) {
+      const run = legacyShadow.get(key);
+      if (!run || backupOnDisk.has(key)) { localRecovery.delete(key); continue; }
+      try {
+        const raw = localStorage.getItem(key);
+        if (written && raw === null) { localRecovery.delete(key); continue; }
+        const prior = raw === null ? null : JSON.parse(raw);
+        if (raw !== null && !sameLegacyStart(run,prior)) continue;
+        if (set(key,JSON.stringify(mergePending(run,prior)))) localRecovery.set(key,true);
+      } catch { /* a read or write can still be refused */ }
+    }
+  }
   function storePending(run, fresh = false) {
     const key = pendingKey(run);
     const prior = readPending(key);
@@ -186,6 +207,7 @@
     const needsBackup = !stored && !shadow && (fresh || sameLegacyStart(run,prior));
     if (!run.batch && (needsBackup || sameLegacyStart(run,shadow))) {
       legacyShadow.set(key,record);
+      if (fresh && needsBackup && !prior) localRecovery.set(key,false);
       void queueLegacyBackup(record,key,needsBackup?'create':'update');
     }
   }
@@ -643,10 +665,12 @@
     return replayingOld;
   }
   async function flush() {
+    recoverLegacyPrimary();
     await Promise.all([flushBatch(), replayOld()]);
   }
-  window.addEventListener('pagehide', () => void flushBatch(true));
+  window.addEventListener('pagehide', () => { recoverLegacyPrimary(); void flushBatch(true); });
   document.addEventListener('visibilitychange', () => {
+    recoverLegacyPrimary();
     void flushBatch(document.visibilityState === 'hidden');
   });
   setInterval(() => void flush(), 5000);
