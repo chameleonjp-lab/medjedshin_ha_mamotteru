@@ -67,7 +67,7 @@
     // Another tab may have stored an accepted receipt or a recorded finish.
     set(key, JSON.stringify({
       ...run, started: run.started || prior?.started === true,
-      retryNotBefore: run.retryNotBefore ?? prior?.retryNotBefore,
+      retryNotBefore: Math.max(run.retryNotBefore ?? 0, prior?.retryNotBefore ?? 0) || undefined,
       result: run.result ?? prior?.result,
       terminal: run.terminal ?? prior?.terminal,
     }));
@@ -310,6 +310,28 @@
     try { return JSON.parse(get(key)); } catch { return null; }
   }
 
+  // Missing is different from an unreadable or conflicting journal. A late
+  // HTTP response must not recreate a receipt another tab already consumed.
+  function legacyJournal(run, key) {
+    try {
+      const raw = localStorage.getItem(key);
+      if (raw === null) return false;
+      const row = JSON.parse(raw);
+      return row?.id === run.id && row.playerId === run.playerId &&
+        row.createdAt === run.createdAt && row.clientVersion === run.clientVersion &&
+        row.name === run.name && !row.batch ? row : null;
+    } catch { return null; }
+  }
+
+  function retryAfterSeconds(raw) {
+    const value = raw?.trim();
+    if (!value) return;
+    const date = /^(?:[A-Za-z]{3}, \d{2} [A-Za-z]{3} \d{4} \d{2}:\d{2}:\d{2} GMT|[A-Za-z]+, \d{2}-[A-Za-z]{3}-\d{2} \d{2}:\d{2}:\d{2} GMT|[A-Za-z]{3} [A-Za-z]{3} {1,2}\d{1,2} \d{2}:\d{2}:\d{2} \d{4})$/;
+    const delay = /^\d+$/.test(value) ? Number(value) :
+      date.test(value) ? Math.ceil((Date.parse(value.endsWith(' GMT') ? value : value + ' GMT') - Date.now())/1000) : NaN;
+    if(Number.isFinite(delay))return Math.min(3600,Math.max(0,delay));
+  }
+
   async function rpc(route, data = {}, keepalive = false) {
     const controller = new AbortController();
     const timeout = setTimeout(() => controller.abort(), 8000);
@@ -323,6 +345,17 @@
         keepalive,
         body: JSON.stringify(data),
       });
+      if ((route === 'medjed_start_batch_v1' || route === 'medjed_start_v1') && (response.status === 429 || response.status === 503)) {
+        const delay = retryAfterSeconds(response.headers.get('Retry-After'));
+        if(delay !== undefined) {
+          // An admission delay without a cursor proves no receipt was accepted.
+          void response.body?.cancel().catch(() => {});
+          if (route === 'medjed_start_batch_v1') return {status:'retry',retry_after_seconds:delay};
+          throw Object.assign(new Error('Start receipt temporarily deferred'), {
+            retryable: true, retryNotBefore: Date.now()+delay*1000,
+          });
+        }
+      }
       if (!response.ok) throw Object.assign(new Error('Ranking request failed'), {
         // Gateway/configuration responses do not prove that a saved play is invalid.
         retryable: true,
@@ -345,7 +378,16 @@
 
   async function send(run, urgent = true) {
     const key = pendingKey(run);
+    const before = run.batch ? null : legacyJournal(run, key);
     try {
+      if (!run.batch) {
+        const durable = before;
+        if (durable?.started === true) run.started = true;
+        const retryNotBefore = Math.max(run.retryNotBefore ?? 0, durable?.retryNotBefore ?? 0);
+        if (!run.started && retryNotBefore > Date.now()) {
+          throw Object.assign(new Error('Start receipt still deferred'), {retryable:true, retryNotBefore});
+        }
+      }
       if (!run.started) {
         await once(starting, run.id, async () => {
           if (run.batch) {
@@ -380,6 +422,16 @@
       }
     } catch (error) {
       if (error.retryable === false) storePending({...run, terminal: true});
+      else if (!run.batch && Number.isSafeInteger(error.retryNotBefore)) {
+        run.retryNotBefore = Math.max(run.retryNotBefore ?? 0, error.retryNotBefore);
+        const active = legacyJournal(run, key);
+        if (active && !active.started && !active.terminal) {
+          storePending({...active, retryNotBefore:run.retryNotBefore});
+        } else if (before === false && active === false) {
+          // The original write may have failed; keep the live unpublished run.
+          storePending(run);
+        }
+      }
       throw error;
     }
   }
