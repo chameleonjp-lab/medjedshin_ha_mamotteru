@@ -310,6 +310,15 @@
     try { return JSON.parse(get(key)); } catch { return null; }
   }
 
+  function retryAfterSeconds(raw) {
+    const value = raw?.trim();
+    if (!value) return;
+    const date = /^(?:[A-Za-z]{3}, \d{2} [A-Za-z]{3} \d{4} \d{2}:\d{2}:\d{2} GMT|[A-Za-z]+, \d{2}-[A-Za-z]{3}-\d{2} \d{2}:\d{2}:\d{2} GMT|[A-Za-z]{3} [A-Za-z]{3} {1,2}\d{1,2} \d{2}:\d{2}:\d{2} \d{4})$/;
+    const delay = /^\d+$/.test(value) ? Number(value) :
+      date.test(value) ? Math.ceil((Date.parse(value.endsWith(' GMT') ? value : value + ' GMT') - Date.now())/1000) : NaN;
+    if(Number.isFinite(delay))return Math.min(3600,Math.max(0,delay));
+  }
+
   async function rpc(route, data = {}, keepalive = false) {
     const controller = new AbortController();
     const timeout = setTimeout(() => controller.abort(), 8000);
@@ -323,6 +332,14 @@
         keepalive,
         body: JSON.stringify(data),
       });
+      if (route === 'medjed_start_batch_v1' && (response.status === 429 || response.status === 503)) {
+        const delay = retryAfterSeconds(response.headers.get('Retry-After'));
+        if(delay !== undefined) {
+          // An admission delay without a cursor proves no receipt was accepted.
+          void response.body?.cancel().catch(() => {});
+          return {status:'retry',retry_after_seconds:delay};
+        }
+      }
       if (!response.ok) throw Object.assign(new Error('Ranking request failed'), {
         // Gateway/configuration responses do not prove that a saved play is invalid.
         retryable: true,

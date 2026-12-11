@@ -89,5 +89,57 @@ try{
  await idle.evaluate(async()=>{await MedjedRanking.flush();await MedjedRanking.flush();});
  assert.equal(await idle.evaluate(async name=>(await indexedDB.databases()).some(db=>db.name===name),dbName),false,'no journal side-effect for an empty profile');
  await empty.close();
+ for(const [status,withDate] of [[429,false],[503,true]]) {
+  const isolated=await browser.newContext({serviceWorkers:'block'});
+  try{
+   await isolated.addInitScript(at=>{
+    window.fixtureNow=at;Date.now=()=>window.fixtureNow;
+    Math.random=()=>0.5;
+    const set=window.setInterval;
+    window.setInterval=(fn,delay,...args)=>delay===5000?0:set(fn,delay,...args);
+   },at);
+   let isOn=true;
+   const sent=[];
+   const cors={'access-control-allow-origin':origin,'access-control-allow-methods':'POST,OPTIONS',
+    'access-control-allow-headers':'apikey,content-type','access-control-expose-headers':'Retry-After'};
+   await isolated.route('**/*',r=>{
+    const u=new URL(r.request().url());
+    if(u.origin===origin&&u.pathname==='/ranking.js')return r.fulfill({contentType:'text/javascript',body:isOn?on:off});
+    if(u.origin===origin)return r.fulfill({contentType:'text/html',body:'<script src="/ranking.js"></script>'});
+    if(u.pathname==='/rest/v1/rpc/medjed_start_batch_v1'){
+     if(r.request().method()==='OPTIONS')return r.fulfill({status:204,headers:cors});
+     assert.equal(r.request().method(),'POST');
+     const body=r.request().postDataJSON();
+     sent.push(body);
+     if(sent.length===1)return r.fulfill({status,headers:{...cors,'Retry-After':withDate?new Date(at+660000+999).toUTCString():'600'},body:'busy'});
+     return r.fulfill({headers:cors,json:{status:'accepted',accepted_through:body.p_from+body.p_runs.length-1}});
+    }
+    return r.abort('blockedbyclient');
+   });
+   const add=await isolated.newPage();
+   await add.goto(origin+'/');
+   const id=await add.evaluate(()=>MedjedRanking.start('').id);
+   await wait(async()=> (await state(add).catch(()=>null))?.last===1,'Start reaches IndexedDB');
+   const flush=(p,t)=>p.evaluate(async t=>{fixtureNow=t;await MedjedRanking.flush();},t);
+   await flush(add,at+60000);
+   assert.equal(sent.length,1);
+   assert.equal((await state(add)).ack,0);
+   await add.close();
+   isOn=false;
+   const restore=await isolated.newPage();
+   await restore.goto(origin+'/');
+   await flush(restore,at+659999);
+   assert.equal(sent.length,1,'The old day must remain pending until the HTTP wait elapses after reopening');
+   await flush(restore,at+660000);
+   assert.equal(sent.length,2);
+   assert.deepEqual(sent[1],sent[0]);
+   assert.equal(sent[1].p_runs[0].run_id,id);
+   assert.equal(sent[1].p_runs[0].play_day,'2026-12-10');
+   assert.equal((await state(restore)).ack,1);
+   await flush(restore,at+900000);
+   assert.equal(sent.length,2);
+  }finally{await isolated.close();}
+ }
+ console.log(engine+': numeric and HTTP-date overloads preserve an exact receipt across closing, rollout OFF, and JST midnight');
  console.log(engine+': OFF reopened persisted partial receipt without replaying the accepted start');
 }finally{await browser.close();}
