@@ -89,7 +89,7 @@ try{
  await idle.evaluate(async()=>{await MedjedRanking.flush();await MedjedRanking.flush();});
  assert.equal(await idle.evaluate(async name=>(await indexedDB.databases()).some(db=>db.name===name),dbName),false,'no journal side-effect for an empty profile');
  await empty.close();
- for(const [status,withDate] of [[429,false],[503,true]]) {
+ for(const [status,withDate,headerVisible,expectedMs] of [[429,false,true,600000],[503,true,true,600000],[429,false,false,30000]]) {
   const isolated=await browser.newContext({serviceWorkers:'block'});
   try{
    await isolated.addInitScript(at=>{
@@ -101,7 +101,7 @@ try{
    let isOn=true;
    const sent=[];
    const cors={'access-control-allow-origin':origin,'access-control-allow-methods':'POST,OPTIONS',
-    'access-control-allow-headers':'apikey,content-type','access-control-expose-headers':'Retry-After'};
+    'access-control-allow-headers':'apikey,content-type',...(headerVisible?{'access-control-expose-headers':'Retry-After'}:{})};
    await isolated.route('**/*',r=>{
     const u=new URL(r.request().url());
     if(u.origin===origin&&u.pathname==='/ranking.js')return r.fulfill({contentType:'text/javascript',body:isOn?on:off});
@@ -128,9 +128,11 @@ try{
    isOn=false;
    const restore=await isolated.newPage();
    await restore.goto(origin+'/');
-   await flush(restore,at+659999);
+   await flush(restore,at+60000+expectedMs-1);
    assert.equal(sent.length,1,'The old day must remain pending until the HTTP wait elapses after reopening');
-   await flush(restore,at+660000);
+   const sibling=await isolated.newPage();
+   await sibling.goto(origin+'/');
+   await Promise.all([flush(restore,at+60000+expectedMs),flush(sibling,at+60000+expectedMs)]);
    assert.equal(sent.length,2);
    assert.deepEqual(sent[1],sent[0]);
    assert.equal(sent[1].p_runs[0].run_id,id);
@@ -140,6 +142,6 @@ try{
    assert.equal(sent.length,2);
   }finally{await isolated.close();}
  }
- console.log(engine+': numeric and HTTP-date overloads preserve an exact receipt across closing, rollout OFF, and JST midnight');
+ console.log(engine+': numeric, HTTP-date and hidden Retry-After cases keep the exact receipt across closing, rollout OFF, two tabs and JST midnight');
  console.log(engine+': OFF reopened persisted partial receipt without replaying the accepted start');
 }finally{await browser.close();}
