@@ -31,11 +31,13 @@ const readRows=page=>page.evaluate(name=>new Promise(resolve=>{
 }),dbName);
 
 try {
- for (const name of ['', 'Fixture Player']) {
+ for (const [name, late] of [['',false],['Fixture Player',false],['',true]]) {
   const context=await browser.newContext({serviceWorkers:'block',locale:'ja-JP',viewport:{width:900,height:700}});
   const sent=[], unrelated=[];
+  let releaseFirst;
+  const firstResponse=new Promise(resolve=>{releaseFirst=resolve;});
   try {
-   await context.addInitScript(t=>{
+   await context.addInitScript(({t,late})=>{
     const phase=new URLSearchParams(location.search).get('phase');
     Date.now=()=>t+(phase==='early'?65000:phase==='recover'?125000:0);
     const put=Storage.prototype.setItem;
@@ -43,9 +45,14 @@ try {
      if(k.startsWith('medjed_ranking_pending_v1:'))throw new DOMException('test storage denied','QuotaExceededError');
      return put.call(this,k,v);
     };
+    // Keep the original response in flight while two separately opened fixture tabs advance time.
+    if (late && phase==='start') {
+     const timeout=window.setTimeout;
+     window.setTimeout=(fn,delay,...args)=>timeout(fn,delay===8000?30000:delay,...args);
+    }
     const timer=window.setInterval;
     window.setInterval=(fn,delay,...args)=>delay===5000?0:timer(fn,delay,...args);
-   },createdAt);
+   },{t:createdAt,late});
    await context.route('**/*',async route=>{
     const rq=route.request(),url=new URL(rq.url());
     if(url.origin===base&&rq.method()==='GET'){
@@ -62,7 +69,10 @@ try {
     if(rq.method()==='OPTIONS')return route.fulfill({status:204,headers});
     if(rpc==='medjed_stats_v1')return route.fulfill({json:[{total_play_count:17}],headers});
     sent.push(rq.postDataJSON());
-    if(sent.length===1)return route.fulfill({status:503,body:'fixture temporary failure',headers:{...headers,'Retry-After':'120'}});
+    if(sent.length===1){
+     if(late) await firstResponse;
+     return route.fulfill({status:503,body:'fixture temporary failure',headers:{...headers,'Retry-After':'120'}});
+    }
     return route.fulfill({json:'accepted',headers});
    });
    const open=async phase=>{
@@ -77,26 +87,37 @@ try {
    await start.locator('#player-name').fill(name);
    await start.locator('#btn-play').click();
    await start.locator('#hud-root').waitFor({state:'visible'});
-   await waitFor(async()=> (await readRows(start))?.[0]?.retryNotBefore === createdAt+120000,
-    'production OFF must retain the start after failed LocalStorage and failed send, with the server deadline');
+   await waitFor(async()=>{
+    const [row]=await readRows(start);
+    return sent.length===1 && row && (late || row.retryNotBefore===createdAt+120000);
+   },'production OFF must retain the start despite failed LocalStorage and preserve the deadline after 503');
    const [saved]=await readRows(start);
    assert.equal(saved.createdAt,createdAt);
    assert.equal(saved.name,name);
    assert.equal(saved.id,sent[0].p_run_id);
-   await start.close();
-   const tooEarly=await open('early');
-   await tooEarly.evaluate(()=>MedjedRanking.flush());
-   assert.equal(sent.length,1,'no background resend before Retry-After expires');
-   await tooEarly.close();
+   if(!late){
+    await start.close();
+    const tooEarly=await open('early');
+    await tooEarly.evaluate(()=>MedjedRanking.flush());
+    assert.equal(sent.length,1,'no background resend before Retry-After expires');
+    await tooEarly.close();
+   }
 
    const tabs=await Promise.all([open('recover'),open('recover')]);
    await waitFor(async()=>sent.length===2 && (await readRows(tabs[0])).length===0,
     'concurrent reloads recover and consume exactly one pending receipt');
    assert.deepEqual(sent[1],sent[0],'old RPC preserves the exact start identity and name');
+   if(late){
+    const response=start.waitForResponse(r=>r.url().endsWith('/medjed_start_v1')&&r.status()===503);
+    releaseFirst();
+    await response;
+    await start.evaluate(()=>MedjedRanking.flush());
+    assert.deepEqual(await readRows(start),[],'a late 503 cannot restore an already-consumed backup');
+   }
    await Promise.all(tabs.map(p=>p.evaluate(()=>MedjedRanking.flush())));
    assert.equal(sent.length,2,'accepted receipt is no longer replayable');
    assert.deepEqual(unrelated,[],'no batch, score or other API was contacted');
-  } finally { await context.close(); }
+  } finally { releaseFirst(); await context.close(); }
  }
  console.log('Actual legacy Medjed entry: guest and named starts persist after storage/network failure; deadline and same-ID concurrent replay verified.');
 } finally { await browser.close(); }
