@@ -198,6 +198,53 @@ try{
   }finally{await legacy.close();}
  }
  console.log(engine+': legacy 429/503 waits survive reopening and result requests without changing the original start ID');
+ const overlap=await browser.newContext({serviceWorkers:'block'});
+ try {
+  const calls=[];
+  let reply;
+  const waitForLate=new Promise(resolve=>{reply=resolve;});
+  await overlap.addInitScript(({at})=>{
+   window.fixtureNow=at;
+   Date.now=()=>window.fixtureNow;
+   const interval=window.setInterval;
+   window.setInterval=(fn,delay,...args)=>delay===5000?0:interval(fn,delay,...args);
+  },{at});
+  await overlap.route('**/*',async r=>{
+   const url=new URL(r.request().url());
+   if(url.origin===origin&&url.pathname==='/ranking.js')return r.fulfill({contentType:'text/javascript',body:off});
+   if(url.origin===origin)return r.fulfill({contentType:'text/html',body:'<script src="/ranking.js"></script>'});
+   const kind=url.pathname.split('/').at(-1);
+   if(!['medjed_start_v1','medjed_finish_v1'].includes(kind))return r.abort('blockedbyclient');
+   const headers={'access-control-allow-origin':origin,'access-control-allow-headers':'apikey,content-type',
+     'access-control-allow-methods':'POST,OPTIONS','access-control-expose-headers':'Retry-After'};
+   if(r.request().method()==='OPTIONS')return r.fulfill({status:204,headers});
+   calls.push([kind,r.request().postDataJSON()]);
+   if(calls.length===1){
+    await waitForLate;
+    return r.fulfill({status:503,body:'late failure',headers:{...headers,'retry-after':'600'}});
+   }
+   return r.fulfill({headers,json:kind==='medjed_start_v1'?'accepted':true});
+  });
+  const owner=await overlap.newPage(),sibling=await overlap.newPage();
+  await owner.goto(origin+'/');
+  const original=await owner.evaluate(()=>window.original=MedjedRanking.start('Fixture'));
+  await sibling.goto(origin+'/');
+  await sibling.evaluate(original=>{window.pendingSend=MedjedRanking.send(original).catch(()=>null);},original);
+  await wait(()=>calls.length===1,'Earlier tab has an in-flight start');
+  await owner.evaluate(async()=>{
+    MedjedRanking.finish(window.original,20,1,false);
+    await MedjedRanking.send(window.original);
+  });
+  const stored=()=>owner.evaluate(id=>localStorage.getItem('medjed_ranking_pending_v1:'+id),original.id);
+  assert.equal(await stored(),null,'An accepted result consumes its pending receipt');
+  reply();
+  await sibling.evaluate(()=>window.pendingSend);
+  assert.equal(await stored(),null,'The late 503 must not bring the consumed receipt back');
+  await sibling.evaluate(async t=>{fixtureNow=t;await MedjedRanking.flush();},at+600001);
+  assert.deepEqual(calls.map(([kind])=>kind),['medjed_start_v1','medjed_start_v1','medjed_finish_v1']);
+  assert.deepEqual(calls[0],calls[1]);
+ }finally{await overlap.close();}
+ console.log(engine+': a late failure cannot resurrect a consumed legacy receipt across tabs');
  console.log(engine+': numeric, HTTP-date and hidden Retry-After cases keep the exact receipt across closing, rollout OFF, two tabs and JST midnight');
  console.log(engine+': OFF reopened persisted partial receipt without replaying the accepted start');
 }finally{await browser.close();}

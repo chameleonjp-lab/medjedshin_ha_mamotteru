@@ -310,6 +310,19 @@
     try { return JSON.parse(get(key)); } catch { return null; }
   }
 
+  // Missing is different from an unreadable or conflicting journal. A late
+  // HTTP response must not recreate a receipt another tab already consumed.
+  function legacyJournal(run, key) {
+    try {
+      const raw = localStorage.getItem(key);
+      if (raw === null) return false;
+      const row = JSON.parse(raw);
+      return row?.id === run.id && row.playerId === run.playerId &&
+        row.createdAt === run.createdAt && row.clientVersion === run.clientVersion &&
+        row.name === run.name && !row.batch ? row : null;
+    } catch { return null; }
+  }
+
   function retryAfterSeconds(raw) {
     const value = raw?.trim();
     if (!value) return;
@@ -365,9 +378,10 @@
 
   async function send(run, urgent = true) {
     const key = pendingKey(run);
+    const before = run.batch ? null : legacyJournal(run, key);
     try {
       if (!run.batch) {
-        const durable = readPending(key);
+        const durable = before;
         if (durable?.started === true) run.started = true;
         const retryNotBefore = Math.max(run.retryNotBefore ?? 0, durable?.retryNotBefore ?? 0);
         if (!run.started && retryNotBefore > Date.now()) {
@@ -410,7 +424,13 @@
       if (error.retryable === false) storePending({...run, terminal: true});
       else if (!run.batch && Number.isSafeInteger(error.retryNotBefore)) {
         run.retryNotBefore = Math.max(run.retryNotBefore ?? 0, error.retryNotBefore);
-        storePending(run);
+        const active = legacyJournal(run, key);
+        if (active && !active.started && !active.terminal) {
+          storePending({...active, retryNotBefore:run.retryNotBefore});
+        } else if (before === false && active === false) {
+          // The original write may have failed; keep the live unpublished run.
+          storePending(run);
+        }
       }
       throw error;
     }
