@@ -27,11 +27,124 @@
   }
 
   function set(key, value) {
-    try { localStorage.setItem(key, value); } catch {}
+    try { localStorage.setItem(key, value); return true; } catch { return false; }
   }
 
-  function forget(key) {
+  // The batch journal is not an outlet for starts owned by the legacy RPC.
+  // Use a separate journal only if the legacy LocalStorage write fails.
+  const legacyBackupName = 'medjed-legacy-pending:v1';
+  const legacyShadow = new Map();
+  const legacyWrites = new Map();
+  let legacyCache;
+  let legacyOpen;
+  let legacyOpenCreates=false;
+  let nextBackupProbeAt=0;
+  const backupOnDisk=new Set();
+
+  function openLegacyBackup(create) {
+    if (legacyCache) return Promise.resolve(legacyCache);
+    if (legacyOpen) return create&&!legacyOpenCreates ? legacyOpen.then(db=>db??openLegacyBackup(true)) : legacyOpen;
+    legacyOpenCreates=create;
+    legacyOpen=new Promise(resolve => {
+      try {
+        const opening = indexedDB.open(legacyBackupName);
+        opening.onupgradeneeded = () => {
+          if (!create) opening.transaction.abort();
+          else opening.result.createObjectStore('pending');
+        };
+        opening.onblocked = opening.onerror = () => resolve(null);
+        opening.onsuccess = () => {
+          const db = opening.result;
+          if (!db.objectStoreNames.contains('pending')) { db.close(); resolve(null); return; }
+          db.onversionchange = () => { db.close(); legacyCache = undefined; };
+          legacyCache = db;
+          resolve(db);
+        };
+      } catch { resolve(null); }
+    }).finally(()=>{legacyOpen=undefined;});
+    return legacyOpen;
+  }
+
+  function sameLegacyStart(a,b) {
+    return !!a && !!b && a.id === b.id && a?.playerId === b?.playerId &&
+      a?.createdAt === b?.createdAt && a?.clientVersion === b?.clientVersion &&
+      a?.name === b?.name && !a?.batch && !b?.batch;
+  }
+  function mergePending(run,prior) {
+    return {...run, started: run.started || prior?.started === true,
+      retryNotBefore: Math.max(run.retryNotBefore ?? 0, prior?.retryNotBefore ?? 0) || undefined,
+      result: run.result ?? prior?.result, terminal: run.terminal ?? prior?.terminal};
+  }
+
+  function queueLegacyBackup(row,key,op) {
+    const pending = Promise.resolve(legacyWrites.get(key)).then(async () => {
+      const db = await openLegacyBackup(op==='create');
+      if (!db) return false;
+      return new Promise(resolve => {
+        try {
+          const tx=db.transaction('pending','readwrite');
+          const store=tx.objectStore('pending');
+          let changed=false;
+          const check=store.get(key);
+          check.onsuccess=()=>{
+            const old=check.result;
+            if (old && !sameLegacyStart(row,old)) return;
+            if (op==='remove') { if(old) store.delete(key); changed=true; }
+            else if (old || op==='create') { store.put(mergePending(row,old),key); changed=true; }
+          };
+          tx.oncomplete=()=>resolve(changed);
+          tx.onabort=tx.onerror=()=>resolve(false);
+        } catch { resolve(false); }
+      });
+    }).catch(()=>false);
+    legacyWrites.set(key,pending);
+    void pending.then(ok=>{
+      if(legacyWrites.get(key)===pending) legacyWrites.delete(key);
+      if(ok) { if(op==='remove') backupOnDisk.delete(key); else backupOnDisk.add(key); }
+      if(!ok && op==='create' && legacyShadow.get(key)?.id===row.id) {
+        window.dispatchEvent(new Event('medjedstartstorageblocked'));
+      }
+    });
+    return pending;
+  }
+
+  async function readLegacyBackups() {
+    await Promise.all(legacyWrites.values());
+    if (!legacyCache && !legacyShadow.size && Date.now()<nextBackupProbeAt) return;
+    const db=await openLegacyBackup(false);
+    if(!db) { nextBackupProbeAt=Date.now()+60_000; return; }
+    return new Promise(resolve=>{
+      try {
+        const tx=db.transaction('pending','readonly');
+        const q=tx.objectStore('pending').getAll();
+        tx.oncomplete=()=>{
+          const persisted=new Set();
+          for (const row of q.result) {
+            if (row?.batch || !uuidPattern.test(row?.id) || !uuidPattern.test(row?.playerId) ||
+                !validName(row.name) || !Number.isSafeInteger(row.createdAt)) continue;
+            const key=pendingKey(row);
+            persisted.add(key);
+            const live=legacyShadow.get(key);
+            if(!live || sameLegacyStart(row,live)) legacyShadow.set(key,mergePending(row,live));
+          }
+          for(const key of backupOnDisk) if(!persisted.has(key)&&!legacyWrites.has(key)) {
+            backupOnDisk.delete(key); legacyShadow.delete(key);
+          }
+          for(const key of persisted) backupOnDisk.add(key);
+          resolve();
+        };
+        tx.onabort=tx.onerror=()=>resolve();
+      } catch { resolve(); }
+    });
+  }
+
+  async function forgetPending(run,key) {
     try { localStorage.removeItem(key); } catch {}
+    const saved=legacyShadow.get(key);
+    if (saved && sameLegacyStart(run,saved)) {
+      legacyShadow.delete(key);
+      await queueLegacyBackup(run,key,'remove');
+    }
   }
 
   function validName(name) {
@@ -50,7 +163,7 @@
       id: crypto.randomUUID(), playerId, name, clientVersion, createdAt: Date.now(), started: false,
       batch: batchEnabled,
     };
-    storePending(run);
+    storePending(run,true);
     if (run.batch) void enqueueBatch(run).catch(() => {});
     return run;
   }
@@ -61,16 +174,17 @@
   }
 
   function pendingKey(run) {return (run.batch ? batchPrefix : pendingPrefix) + run.id;}
-  function storePending(run) {
+  function storePending(run, fresh = false) {
     const key = pendingKey(run);
     const prior = readPending(key);
     // Another tab may have stored an accepted receipt or a recorded finish.
-    set(key, JSON.stringify({
-      ...run, started: run.started || prior?.started === true,
-      retryNotBefore: Math.max(run.retryNotBefore ?? 0, prior?.retryNotBefore ?? 0) || undefined,
-      result: run.result ?? prior?.result,
-      terminal: run.terminal ?? prior?.terminal,
-    }));
+    const record=mergePending(run,prior);
+    const shadow=legacyShadow.get(key);
+    const stored=!shadow && set(key,JSON.stringify(record));
+    if (!run.batch && ((!stored && fresh) || (shadow && sameLegacyStart(run,shadow)))) {
+      legacyShadow.set(key,record);
+      void queueLegacyBackup(record,key,fresh?'create':'update');
+    }
   }
 
   // Receipt-preserving sender for Medjed; keeps the canonical player/UUID/name receipt.
@@ -307,7 +421,12 @@
   }
 
   function readPending(key) {
-    try { return JSON.parse(get(key)); } catch { return null; }
+    try {
+      const local=JSON.parse(get(key));
+      const backup=legacyShadow.get(key);
+      if(local && backup) return sameLegacyStart(local,backup)?mergePending(local,backup):local;
+      return local??backup??null;
+    } catch { return null; }
   }
 
   // Missing is different from an unreadable or conflicting journal. A late
@@ -315,12 +434,17 @@
   function legacyJournal(run, key) {
     try {
       const raw = localStorage.getItem(key);
-      if (raw === null) return false;
+      if (raw === null) {
+        const backup=legacyShadow.get(key);
+        return backup?(sameLegacyStart(run,backup)?backup:null):false;
+      }
       const row = JSON.parse(raw);
-      return row?.id === run.id && row.playerId === run.playerId &&
-        row.createdAt === run.createdAt && row.clientVersion === run.clientVersion &&
-        row.name === run.name && !row.batch ? row : null;
-    } catch { return null; }
+      const backup=legacyShadow.get(key);
+      return sameLegacyStart(run,row) ? (sameLegacyStart(row,backup)?mergePending(row,backup):row) : null;
+    } catch {
+      const backup=legacyShadow.get(key);
+      return sameLegacyStart(run,backup)?backup:null;
+    }
   }
 
   function retryAfterSeconds(raw) {
@@ -416,9 +540,9 @@
           p_run_id: run.id, p_player_id: run.playerId, p_score: score, p_wave: wave, p_cleared: cleared,
         }));
         if (accepted !== true) throw Object.assign(new Error('Result was not accepted'), { retryable: false });
-        forget(key);
+        await forgetPending(run,key);
       } else if (!run.name || !readPending(key)?.result) {
-        forget(key);
+        await forgetPending(run,key);
       }
     } catch (error) {
       if (error.retryable === false) storePending({...run, terminal: true});
@@ -438,7 +562,8 @@
 
   function pendingEntries(prefix) {
     let keys;
-    try { keys = Object.keys(localStorage).filter(key => key.startsWith(prefix)); } catch { return []; }
+    try { keys = Object.keys(localStorage).filter(key => key.startsWith(prefix)); } catch { keys=[]; }
+    if(prefix===pendingPrefix) keys=[...new Set([...keys,...legacyShadow.keys()])];
     return keys.flatMap(key => {
       const run = readPending(key);
       if (!run || run.terminal === true || key !== pendingKey(run) || !uuidPattern.test(run.id) ||
@@ -490,9 +615,10 @@
   }
   async function replayOld() {
     if (replayingOld || navigator.onLine === false) return replayingOld;
-    const [next] = pendingEntries(pendingPrefix).filter(run => run.createdAt <= Date.now()-minute).sort((a,b) => a.createdAt-b.createdAt);
-    if (!next) return;
     replayingOld = (async () => {
+      await readLegacyBackups();
+      const [next] = pendingEntries(pendingPrefix).filter(run => run.createdAt <= Date.now()-minute).sort((a,b) => a.createdAt-b.createdAt);
+      if (!next) return;
       const batch = await getBatch();
       // An IndexedDB claim grants at most one old retry per browser/minute across tabs.
       // Fresh starts and a result expressly sent by the game don't use this replay gate.
