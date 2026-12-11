@@ -67,7 +67,7 @@
     // Another tab may have stored an accepted receipt or a recorded finish.
     set(key, JSON.stringify({
       ...run, started: run.started || prior?.started === true,
-      retryNotBefore: run.retryNotBefore ?? prior?.retryNotBefore,
+      retryNotBefore: Math.max(run.retryNotBefore ?? 0, prior?.retryNotBefore ?? 0) || undefined,
       result: run.result ?? prior?.result,
       terminal: run.terminal ?? prior?.terminal,
     }));
@@ -332,12 +332,15 @@
         keepalive,
         body: JSON.stringify(data),
       });
-      if (route === 'medjed_start_batch_v1' && (response.status === 429 || response.status === 503)) {
+      if ((route === 'medjed_start_batch_v1' || route === 'medjed_start_v1') && (response.status === 429 || response.status === 503)) {
         const delay = retryAfterSeconds(response.headers.get('Retry-After'));
         if(delay !== undefined) {
           // An admission delay without a cursor proves no receipt was accepted.
           void response.body?.cancel().catch(() => {});
-          return {status:'retry',retry_after_seconds:delay};
+          if (route === 'medjed_start_batch_v1') return {status:'retry',retry_after_seconds:delay};
+          throw Object.assign(new Error('Start receipt temporarily deferred'), {
+            retryable: true, retryNotBefore: Date.now()+delay*1000,
+          });
         }
       }
       if (!response.ok) throw Object.assign(new Error('Ranking request failed'), {
@@ -363,6 +366,14 @@
   async function send(run, urgent = true) {
     const key = pendingKey(run);
     try {
+      if (!run.batch) {
+        const durable = readPending(key);
+        if (durable?.started === true) run.started = true;
+        const retryNotBefore = Math.max(run.retryNotBefore ?? 0, durable?.retryNotBefore ?? 0);
+        if (!run.started && retryNotBefore > Date.now()) {
+          throw Object.assign(new Error('Start receipt still deferred'), {retryable:true, retryNotBefore});
+        }
+      }
       if (!run.started) {
         await once(starting, run.id, async () => {
           if (run.batch) {
@@ -397,6 +408,10 @@
       }
     } catch (error) {
       if (error.retryable === false) storePending({...run, terminal: true});
+      else if (!run.batch && Number.isSafeInteger(error.retryNotBefore)) {
+        run.retryNotBefore = Math.max(run.retryNotBefore ?? 0, error.retryNotBefore);
+        storePending(run);
+      }
       throw error;
     }
   }

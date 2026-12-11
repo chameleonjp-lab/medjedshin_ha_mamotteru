@@ -142,6 +142,62 @@ try{
    assert.equal(sent.length,2);
   }finally{await isolated.close();}
  }
+ for (const status of [429,503]) {
+  const legacy=await browser.newContext({serviceWorkers:'block'});
+  try {
+   const calls=[];
+   await legacy.addInitScript(({ at })=>{
+    window.fixtureNow=at;
+    Date.now=()=>window.fixtureNow;
+    const interval=window.setInterval;
+    window.setInterval=(fn,delay,...args)=>delay===5000?0:interval(fn,delay,...args);
+   },{at});
+   await legacy.route('**/*',r=>{
+    const url=new URL(r.request().url());
+    if(url.origin===origin&&url.pathname==='/ranking.js')return r.fulfill({contentType:'text/javascript',body:off});
+    if(url.origin===origin)return r.fulfill({contentType:'text/html',body:'<script src="/ranking.js"></script>'});
+    const kind=url.pathname.split('/').at(-1);
+    if(!['medjed_start_v1','medjed_finish_v1'].includes(kind))return r.abort('blockedbyclient');
+    const headers={'access-control-allow-origin':origin,'access-control-allow-headers':'apikey,content-type',
+      'access-control-allow-methods':'POST,OPTIONS','access-control-expose-headers':'Retry-After'};
+    if(r.request().method()==='OPTIONS')return r.fulfill({status:204,headers});
+    calls.push([kind,r.request().postDataJSON()]);
+    if(calls.length===1)return r.fulfill({status,body:'fixture busy',headers:{
+     ...headers,'retry-after':status===429?'600':new Date(at+600000).toUTCString(),
+    }});
+    return r.fulfill({headers,json:kind==='medjed_start_v1'?'accepted':true});
+   });
+   const old=await legacy.newPage();
+   await old.goto(origin+'/');
+   const original=await old.evaluate(async()=>{
+    const run=MedjedRanking.start('Fixture');
+    await MedjedRanking.send(run).catch(()=>{});
+    return run;
+   });
+   assert.equal(original.retryNotBefore,at+600000);
+   await old.close();
+   const reopened=await legacy.newPage();
+   await reopened.goto(origin+'/');
+   await reopened.evaluate(async ({original,t})=>{
+    fixtureNow=t;
+    const run=JSON.parse(localStorage.getItem('medjed_ranking_pending_v1:'+original.id));
+    MedjedRanking.finish(run,20,1,false);
+    await MedjedRanking.send(run).catch(()=>{});
+    await MedjedRanking.flush();
+   },{original,t:at+599999});
+   assert.equal(calls.length,1,'Neither a result click nor background replay may shorten the wait');
+   await reopened.evaluate(async ({id,t})=>{
+    fixtureNow=t;
+    const run=JSON.parse(localStorage.getItem('medjed_ranking_pending_v1:'+id));
+    await MedjedRanking.send(run);
+   },{id:original.id,t:at+600000});
+   assert.deepEqual(calls.map(([kind])=>kind),['medjed_start_v1','medjed_start_v1','medjed_finish_v1']);
+   assert.deepEqual(calls[1],calls[0]);
+   assert.equal(calls[2][1].p_run_id,original.id);
+   assert.equal(await reopened.evaluate(id=>localStorage.getItem('medjed_ranking_pending_v1:'+id),original.id),null);
+  }finally{await legacy.close();}
+ }
+ console.log(engine+': legacy 429/503 waits survive reopening and result requests without changing the original start ID');
  console.log(engine+': numeric, HTTP-date and hidden Retry-After cases keep the exact receipt across closing, rollout OFF, two tabs and JST midnight');
  console.log(engine+': OFF reopened persisted partial receipt without replaying the accepted start');
 }finally{await browser.close();}
