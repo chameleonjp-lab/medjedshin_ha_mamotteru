@@ -89,6 +89,7 @@
           const check=store.get(key);
           check.onsuccess=()=>{
             const old=check.result;
+            if (op==='create' && !sameLegacyStart(row,legacyShadow.get(key))) return;
             if (old && !sameLegacyStart(row,old)) return;
             if (op==='remove') { if(old) store.delete(key); changed=true; }
             else if (old || op==='create') { store.put(mergePending(row,old),key); changed=true; }
@@ -188,7 +189,11 @@
       if (!run || backupOnDisk.has(key)) { localRecovery.delete(key); continue; }
       try {
         const raw = localStorage.getItem(key);
-        if (written && raw === null) { localRecovery.delete(key); continue; }
+        if (written && raw === null) {
+          localRecovery.delete(key);
+          legacyShadow.delete(key);
+          continue;
+        }
         const prior = raw === null ? null : JSON.parse(raw);
         if (raw !== null && !sameLegacyStart(run,prior)) continue;
         if (set(key,JSON.stringify(mergePending(run,prior)))) localRecovery.set(key,true);

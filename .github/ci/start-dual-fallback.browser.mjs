@@ -30,11 +30,13 @@ try {
           if(!window.allowStore&&k.startsWith('medjed_ranking_pending_v1:'))throw Error('fixture LocalStorage denial');
           return nativeSet.call(this,k,v);
         };
+        const originalIdb=window.indexedDB;
         if(phase==='start')Object.defineProperty(window,'indexedDB',{get(){
+          if(window.recoverInFirstTab)return originalIdb;
           if(mode==='stalled')return {open(){window.openStalled=true;return {};}};
           throw Error('fixture IndexedDB denial');
         }});
-        Object.defineProperty(Navigator.prototype,'onLine',{get:()=>phase==='recover'});
+        Object.defineProperty(Navigator.prototype,'onLine',{get:()=>phase==='recover'||window.recoverInFirstTab===true});
         const timer=window.setInterval;
         window.setInterval=(cb,ms,...args)=>ms===5000?0:timer(cb,ms,...args);
       },{at,mode});
@@ -64,7 +66,7 @@ try {
       assert.equal(await current.evaluate(k=>localStorage.getItem(k),key),null);
       if(mode==='stalled')await current.waitForFunction(()=>window.openStalled);
       await current.evaluate(t=>{window.clock=t+5000;window.allowStore=true;},at);
-      const sibling=mode==='conflict'||mode==='consumed'?await open('observer'):null;
+      const sibling=mode==='conflict'?await open('observer'):mode==='consumed'?await open('recover'):null;
       const read=p=>p.evaluate(k=>JSON.parse(localStorage.getItem(k)),key);
       const save=()=>current.evaluate(()=>window.dispatchEvent(new PageTransitionEvent('pagehide')));
       if(mode==='conflict'){
@@ -82,9 +84,17 @@ try {
         assert.equal(saved.name,run.name);
         assert.deepEqual(saved.result,run.result);
         if(mode==='consumed'){
-          await sibling.evaluate(k=>localStorage.removeItem(k),key);
+          await sibling.evaluate(()=>MedjedRanking.flush());
+          assert.equal(writes.length,1,'the sibling actually acknowledged the start');
+          assert.equal(await read(current),null,'sibling removed the acknowledged receipt');
           await save();
-          assert.equal(await read(current),null,'do not recreate a receipt another tab removed');
+          assert.equal(await read(current),null,'do not recreate the consumed primary receipt');
+          await current.evaluate(async t=>{
+            window.clock=t+300000;
+            window.recoverInFirstTab=true;
+            await MedjedRanking.flush();
+          },at);
+          assert.equal(writes.length,1,'recovering IndexedDB later must not resend the in-memory shadow');
           await current.close();
         }else{
           await current.close();
