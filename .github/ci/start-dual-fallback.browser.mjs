@@ -153,6 +153,19 @@ try {
       const time=async delta=>Promise.all(tabs.map(p=>p.evaluate(t=>{window.clock=t;},at+delta)));
       const flush=p=>p.evaluate(()=>MedjedRanking.flush());
       await time(120000);
+      await tabs[0].evaluate(()=>{
+        window.originalFixtureSetItem=Storage.prototype.setItem;
+        Storage.prototype.setItem=function(key,value){
+          if(key==='medjed:legacy-replay:v1')throw Error('fixture refuses durable retry lease');
+          return window.originalFixtureSetItem.call(this,key,value);
+        };
+      });
+      await flush(tabs[0]);
+      assert.deepEqual(requests,[],'without durable cross-tab coordination, do not send');
+      assert.deepEqual(await tabs[0].evaluate(ids=>ids.map(id=>
+        JSON.parse(localStorage.getItem('medjed_ranking_pending_v1:'+id))?.id),runs.map(r=>r.id)),
+        runs.map(r=>r.id),'refusing coordination does not remove either saved start');
+      await tabs[0].evaluate(()=>{Storage.prototype.setItem=window.originalFixtureSetItem;});
       await flush(tabs[0]);
       assert.deepEqual(requests.map(r=>r.p_run_id),[runs[0].id],'only the original due start may be restored without IndexedDB');
       await time(179999);
