@@ -643,29 +643,74 @@
     })().catch(() => {}).finally(() => {background = undefined;});
     return background;
   }
+  const legacyReplayGate = 'medjed:legacy-replay:v1';
+  function readLegacyReplayGate() {
+    try {
+      const raw=localStorage.getItem(legacyReplayGate);
+      const row=raw===null?{due:0,failures:0}:JSON.parse(raw);
+      if(Number.isSafeInteger(row?.due)&&row.due>=0&&
+         Number.isInteger(row?.failures)&&row.failures>=0&&row.failures<=5)return row;
+    } catch {}
+    return null;
+  }
+  function setLegacyReplayGate(due,failures) {
+    try {
+      const value=JSON.stringify({due,failures});
+      localStorage.setItem(legacyReplayGate,value);
+      return localStorage.getItem(legacyReplayGate)===value;
+    } catch {return false;}
+  }
+  async function replayLegacyWithGate(next,locked) {
+    const key=pendingKey(next);
+    let active=readPending(key);
+    const now=Date.now();
+    if(!sameLegacyStart(next,active)||active.terminal||(active.retryNotBefore??0)>now)return;
+    const localGate=locked?readLegacyReplayGate():null;
+    if((localGate?.due??0)>now)return;
+    let outbox;
+    try {
+      const batch=await getBatch();
+      // Refusal is authoritative; only an unavailable IndexedDB is eligible
+      // for the fallback while we exclusively hold the cross-tab Web Lock.
+      if(!await batch.claimLegacy(now))return;
+      outbox=batch;
+    } catch {
+      if(!localGate)return;
+    }
+    const reserved=localGate&&setLegacyReplayGate(now+minute,localGate.failures);
+    if(!outbox&&!reserved)return;
+    let failed=false;
+    try {
+      active=readPending(key);
+      if(sameLegacyStart(next,active)&&!active.terminal&&(active.retryNotBefore??0)<=Date.now())await send(active,false);
+    } catch (error) {
+      failed=error.retryable!==false;
+      if(failed){
+        active=readPending(key);
+        if(sameLegacyStart(next,active)&&!active.terminal)storePending({
+          ...active,retryNotBefore:Math.max(active.retryNotBefore??0,Date.now()+2*minute),
+        });
+      }
+    } finally {
+      const finished=Date.now();
+      if(reserved){
+        const failures=failed?Math.min(5,localGate.failures+1):0;
+        setLegacyReplayGate(finished+Math.min(15*minute,minute*2**failures),failures);
+      }
+      if(outbox)await outbox.settleLegacy(finished,failed);
+    }
+  }
   async function replayOld() {
     if (replayingOld || navigator.onLine === false) return replayingOld;
     replayingOld = (async () => {
       await readLegacyBackups();
       const [next] = pendingEntries(pendingPrefix).filter(run => run.createdAt <= Date.now()-minute).sort((a,b) => a.createdAt-b.createdAt);
       if (!next) return;
-      const batch = await getBatch();
-      // An IndexedDB claim grants at most one old retry per browser/minute across tabs.
-      // Fresh starts and a result expressly sent by the game don't use this replay gate.
-      if (!await batch.claimLegacy(Date.now())) return;
-      let failed = false;
-      let active = readPending(pendingKey(next));
-      const key = pendingKey(next);
-      try { if (active && !active.terminal) await send(active, false); }
-      catch (error) { 
-        failed = error.retryable !== false;
-        if (failed) {
-          active = readPending(key);
-          if (active && !active.terminal) storePending({
-            ...active, retryNotBefore: Date.now()+2*minute,
-          });
-        }
-      } finally { await batch.settleLegacy(Date.now(), failed); }
+      const locks=navigator.locks;
+      if(locks?.request) {
+        return locks.request(legacyReplayGate,{ifAvailable:true},lock=>lock&&replayLegacyWithGate(next,true));
+      }
+      return replayLegacyWithGate(next,false);
     })().catch(() => {}).finally(() => { replayingOld = undefined; });
     return replayingOld;
   }
