@@ -113,4 +113,70 @@ try {
       console.log(engine.name(),mode,'passed');
     }finally{await ctx.close();}
   }
+
+  {
+    const ctx=await browser.newContext({serviceWorkers:'block'});
+    const requests=[], unexpected=[];
+    try {
+      await ctx.addInitScript(at=>{
+        window.clock=at;
+        Date.now=()=>window.clock;
+        if(location.search==='?no-idb')Object.defineProperty(window,'indexedDB',{get(){
+          throw Error('fixture IndexedDB denial on reload');
+        }});
+        const timer=window.setInterval;
+        window.setInterval=(cb,ms,...args)=>ms===5000?0:timer(cb,ms,...args);
+      },at);
+      await ctx.route('**/*',r=>{
+        const q=r.request(),u=new URL(q.url());
+        if(u.origin!==base){unexpected.push(u.href);return r.abort();}
+        if(u.pathname==='/')return r.fulfill({contentType:'text/html',body:'<!doctype html><script src="/ranking-client.js"></script>'});
+        if(u.pathname==='/ranking-client.js')return r.fulfill({contentType:'text/javascript',body:isolated});
+        if(u.pathname==='/favicon.ico')return r.fulfill({status:204});
+        if(u.pathname==='/rest/v1/rpc/medjed_start_v1'&&q.method()==='POST'){
+          requests.push(q.postDataJSON());
+          return r.fulfill({json:'accepted'});
+        }
+        unexpected.push(u.href);
+        return r.abort();
+      });
+      const open=async mode=>{const p=await ctx.newPage();await p.goto(base+'/?'+mode);return p;};
+      const initial=await open('healthy');
+      const runs=await initial.evaluate(()=>{
+        const first=MedjedRanking.start('');
+        window.clock+=1;
+        return [first,MedjedRanking.start('')];
+      });
+      await initial.close();
+      const tabs=await Promise.all([open('no-idb'),open('healthy')]);
+      assert.ok(await tabs[0].evaluate(()=>typeof navigator.locks?.request==='function'),'fixture requires real Web Locks');
+      const time=async delta=>Promise.all(tabs.map(p=>p.evaluate(t=>{window.clock=t;},at+delta)));
+      const flush=p=>p.evaluate(()=>MedjedRanking.flush());
+      await time(120000);
+      await tabs[0].evaluate(()=>{
+        window.originalFixtureSetItem=Storage.prototype.setItem;
+        Storage.prototype.setItem=function(key,value){
+          if(key==='medjed:legacy-replay:v1')throw Error('fixture refuses durable retry lease');
+          return window.originalFixtureSetItem.call(this,key,value);
+        };
+      });
+      await flush(tabs[0]);
+      assert.deepEqual(requests,[],'without durable cross-tab coordination, do not send');
+      assert.deepEqual(await tabs[0].evaluate(ids=>ids.map(id=>
+        JSON.parse(localStorage.getItem('medjed_ranking_pending_v1:'+id))?.id),runs.map(r=>r.id)),
+        runs.map(r=>r.id),'refusing coordination does not remove either saved start');
+      await tabs[0].evaluate(()=>{Storage.prototype.setItem=window.originalFixtureSetItem;});
+      await flush(tabs[0]);
+      assert.deepEqual(requests.map(r=>r.p_run_id),[runs[0].id],'only the original due start may be restored without IndexedDB');
+      await time(179999);
+      await Promise.all(tabs.map(flush));
+      assert.deepEqual(requests.map(r=>r.p_run_id),[runs[0].id],'healthy and degraded tabs must share the deadline');
+      await time(180000);
+      await Promise.all(tabs.map(flush));
+      assert.deepEqual(requests.map(r=>r.p_run_id),runs.map(r=>r.id),'one request per window, no replay of the acknowledged row');
+      for(let i=0;i<2;i++)assert.equal(requests[i].p_player_id,runs[i].playerId);
+      assert.deepEqual(unexpected,[]);
+      console.log(engine.name(),'legacy retry without IndexedDB and shared Web Locks deadline passed');
+    }finally{await ctx.close();}
+  }
 }finally{await browser.close();}
